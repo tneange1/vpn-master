@@ -50,7 +50,7 @@ async def menu(c: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "help")
 async def help_(c: CallbackQuery):
     await show(c, "❓ <b>Как пользоваться</b>\n\n"
-                  "<b>📦 Установка</b> — Remnawave (панель + подписка + Caddy/Nginx, секретный путь по желанию), "
+                  "<b>📦 Установка</b> — Remnawave (панель + подписка + Caddy/Nginx, защита по docs.rw по желанию), "
                   "Bedolaga Bot и Cabinet (на тот же сервер или отдельный), подключение существующей панели "
                   "с перенастройкой прокси.\n\n"
                   "<b>🖥 Серверы</b> — добавление (IP, пользователь, пароль или ключ), состояние, терминал, "
@@ -58,7 +58,7 @@ async def help_(c: CallbackQuery):
                   "<b>🛠 Управление</b>\n"
                   "• Панели: ноды (self-steal certbot + Nginx), хосты, профили Reality/Hysteria2, сквады\n"
                   "• Модификации: Link Extractor, Backup-Restore (на панель, свой бот), WARP (на ноду)\n"
-                  "• Безопасность: UFW, вход по паролю вкл/выкл, ключи, секретная ссылка панели\n"
+                  "• Безопасность: UFW, вход по паролю вкл/выкл, ключи, защита панели (Caddy with custom path / TinyAuth), Caddy ⇄ Nginx\n"
                   "• Обновления: всё по отдельности\n\n"
                   "<b>🔐 Доступы</b> — серверы, пароли, токены. <b>🔑 SSH-ключи</b> — загрузка из файла, "
                   "раздача по серверам. Всё в PostgreSQL, секреты зашифрованы.\n\n"

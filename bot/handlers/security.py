@@ -1,12 +1,11 @@
 """«Настройка безопасности»: UFW (правила, IPv6, ping, сброс), SSH (порт, пароль, root), защита панели."""
 import re
-import secrets
 
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
-from .. import crypto, db, proxy, scripts, ssh
+from .. import crypto, db, pauth, proxy, scripts, ssh
 from ..forms import Field, form, start_form
 from ..runner import run_task
 from ..ui import chat_id, h, kb, say, show
@@ -22,10 +21,10 @@ async def sec_menu(c: CallbackQuery):
     servers = await db.all_(db.Server)
     panels = await db.all_(db.Panel)
     rows = [[(await server_label(s), f"sec:s:{s.id}")] for s in servers]
-    rows += [[(f"🔒 Секретный путь · {p.name}", f"sec:p:{p.id}")] for p in panels]
+    rows += [[(f"🔒 Защита панели · {p.name}", f"sec:p:{p.id}")] for p in panels]
     rows.append([("⬅️ Назад", "mng")])
     await show(c, "🛡 <b>Безопасность</b>\n\nСервер: UFW, IPv6, ping, SSH-порт, вход по паролю, root.\n"
-                  "Панель: секретный путь (вход https://панель/КЛЮЧ, API — X-Api-Key).", kb(*rows))
+                  "Панель: защита по docs.rw (Caddy with custom path / TinyAuth), API — X-Api-Key.", kb(*rows))
 
 
 async def _srv(c: CallbackQuery, idx: int = 2) -> db.Server | None:
@@ -274,62 +273,173 @@ async def ssh_port(c: CallbackQuery, state: FSMContext):
     await start_form(c, state, "ssh_port", ctx={"id": int(c.data.split(":")[2])})
 
 
-# ------------------------------------------------------------------ защита панели (секретный путь = X-Api-Key)
+# ------------------------------------------------------------------ защита панели (docs.rw/security)
+async def _psrv(p: db.Panel):
+    return await db.get(db.Server, p.server_id) if p.server_id else None
+
+
 @router.callback_query(F.data.startswith("sec:p:"))
 async def sec_panel(c: CallbackQuery):
-    p = await db.get(db.Panel, c.data.split(":")[2])
+    await _sec_screen(c, await db.get(db.Panel, c.data.split(":")[2]))
+
+
+async def _sec_screen(event, p: db.Panel):
+    from .install import protect_text
     i = p.id
-    key = proxy.panel_cookie(p)
-    text = (f"🔒 <b>Секретный путь · {h(p.name)}</b>: {'включён' if key else 'выключен'}\n\n"
-            "Один ключ на всё:\n"
-            "• браузер — <code>https://панель/КЛЮЧ</code> (поставит cookie и пустит в панель);\n"
-            "• API (Bedolaga, этот бот) — заголовок <code>X-Api-Key: КЛЮЧ</code>;\n"
-            "• всем остальным соединение рвётся. Домен подписки остаётся открытым.")
-    if key:
-        text += (f"\n\nВход: <tg-spoiler>{h(proxy.login_url(p.domain, key))}</tg-spoiler>\n"
-                 f"X-Api-Key: <tg-spoiler><code>{h(key)}</code></tg-spoiler>")
+    server = await _psrv(p)
+    kind = proxy.kind_of(server)
+    cf = pauth.conf(p)
+    text = (f"🔒 <b>Защита панели · {h(p.name)}</b>\n"
+            f"Прокси: {kind.capitalize()} · по docs.rw: "
+            + ("<i>Caddy with custom path</i>" if kind == "caddy" else "<i>TinyAuth for Nginx</i>")
+            + "\n\n" + protect_text(p))
+    if p.protected:
+        text += (f"API: {pauth.API_MODES.get(cf.get('api', 'protected'))}\n"
+                 f"X-Api-Key (бот/Bedolaga): <tg-spoiler><code>{h(pauth.xkey(p) or '—')}</code></tg-spoiler>\n")
+    else:
+        text += ("\nCaddy: вход только по секретному пути <code>https://панель/путь</code> → логин/пароль + MFA, "
+                 "без пути — обрыв.\nNginx: каждый запрос проверяет TinyAuth, вход на отдельном домене.\n"
+                 "API-ключ для бота и Bedolaga выпускается автоматически.")
     if not p.managed_proxy:
-        text += "\n\n⚠️ Прокси сейчас не от бота — при включении бот заберёт его на себя (🩹 фикс с бэкапом и откатом)."
-    await show(c, text, kb([("✨ Включить с новым ключом", f"sec:pon:{i}"), ("✏️ Свой ключ", f"sec:pkey:{i}")],
-                           [("⛔️ Выключить", f"sec:poff:{i}")],
-                           [("⬅️ Назад", "sec"), ("🖥 Панель", f"pn:v:{i}")]))
+        text += "\n⚠️ Прокси сейчас не от бота — при включении бот заберёт его на себя (бэкап и откат)."
+    rows = []
+    if not p.protected:
+        rows.append([("🔒 Включить защиту", f"sec:pon:{i}", "success")])
+    else:
+        if kind == "caddy":
+            rows.append([(f"🔐 MFA: {'вкл' if cf.get('mfa', True) else 'выкл'}", f"sec:pmfa:{i}"),
+                         ("✏️ Путь входа", f"sec:pkey:{i}")])
+        else:
+            rows.append([("🌐 Домен входа TinyAuth", f"sec:pta:{i}")])
+        rows.append([("📡 Режим API", f"sec:papi:{i}"), ("👤 Логин/пароль", f"sec:pcred:{i}")])
+        rows.append([("♻️ Новый API-ключ", f"sec:prot:{i}"), ("⛔️ Выключить", f"sec:poff:{i}", "danger")])
+    rows.append([(f"🔀 Перейти на {'Nginx' if kind == 'caddy' else 'Caddy'}", f"pn:sw:{i}")])
+    rows.append([("⬅️ Назад", "sec"), ("🖥 Панель", f"pn:v:{i}")])
+    await show(event, text, kb(*rows))
 
 
-async def _apply_key(event, bot: Bot, p: db.Panel, key: str | None):
-    """Сохранить ключ и пересобрать прокси сервера (фикс), затем Bedolaga получит новый X-Api-Key."""
+async def _apply(event, bot: Bot, p: db.Panel, change, reset_portal: bool = False):
+    """change(p) меняет защиту в памяти → пересборка прокси сервера; не вышло — ничего не сохраняем."""
     from ..discover import fix_proxy
-    server = await db.get(db.Server, p.server_id)
+    from .install import protect_text
+    server = await _psrv(p)
     if not server:
         return await say(event, "❌ У панели нет SSH-сервера.", kb([("🖥 Сервер панели", f"pn:srv:{p.id}")]))
-    old = (p.protected, p.cookie_enc)
-    p.protected, p.cookie_enc = bool(key), crypto.enc(key) if key else None
-    p = await db.save(p)
-    ok = await fix_proxy(bot, chat_id(event), server)
-    if not ok:
-        p.protected, p.cookie_enc = old
+    kind = proxy.kind_of(server)
+    old = (p.protected, p.cookie_enc, p.auth_enc)
+    change(p)
+    if p.protected and kind == "nginx" and not pauth.conf(p).get("ta_domain"):
+        return await say(event, "Для Nginx нужен домен страницы входа TinyAuth.",
+                         kb([("🌐 Указать домен", f"sec:pta:{p.id}")], [("⬅️ Назад", f"sec:p:{p.id}")]))
+    if not p.managed_proxy:
         await db.save(p)
-        return await say(event, "❌ Не применилось — ключ не меняю.", kb([("⬅️ Назад", f"sec:p:{p.id}")]))
-    await say(event, "✅ Секретный путь " + ("включён." if key else "выключен."), kb([("⬅️ Назад", f"sec:p:{p.id}")]))
+        ok = await fix_proxy(bot, chat_id(event), server)
+        if not ok:
+            p = await db.get(db.Panel, p.id)
+            p.protected, p.cookie_enc, p.auth_enc = old
+            await db.save(p)
+    else:
+        res = await proxy.apply(bot, chat_id(event), server, "🔒 Защита панели", override=[p], reset_portal=reset_portal)
+        ok = bool(res and res.ok)
+    p = await db.get(db.Panel, p.id)
+    await say(event, ("✅ Применено.\n\n" + protect_text(p)) if ok
+              else "❌ Не применилось — прежние настройки остались (лог выше).",
+              kb([("⬅️ Защита панели", f"sec:p:{p.id}")]))
 
 
-@router.callback_query(F.data.startswith(("sec:pon:", "sec:poff:")))
-async def sec_panel_toggle(c: CallbackQuery, bot: Bot):
-    p = await db.get(db.Panel, c.data.split(":")[2])
+@router.callback_query(F.data.startswith(("sec:pon:", "sec:poff:", "sec:pmfa:", "sec:papi:", "sec:prot:")))
+async def sec_panel_toggle(c: CallbackQuery, bot: Bot, state: FSMContext):
+    act, pid = c.data.split(":")[1], c.data.split(":")[2]
+    p = await db.get(db.Panel, pid)
+    server = await _psrv(p)
+    kind = proxy.kind_of(server)
+    if act == "pon" and kind == "nginx" and not pauth.conf(p).get("ta_domain"):
+        return await start_form(c, state, "sec_pta", ctx={"id": p.id, "enable": True})
     await c.answer()
-    key = secrets.token_urlsafe(24).replace("-", "x").replace("_", "y") if c.data.startswith("sec:pon:") else None
-    await _apply_key(c, bot, p, key)
+
+    def change(x: db.Panel):
+        cf = pauth.conf(x)
+        if act == "pon":
+            x.protected = True
+            pauth.ensure(x, kind)
+        elif act == "poff":
+            x.protected = False
+        elif act == "pmfa":
+            cf["mfa"] = not cf.get("mfa", True)
+            pauth.set_conf(x, cf)
+        elif act == "papi":
+            modes = list(pauth.API_MODES)
+            cf["api"] = modes[(modes.index(cf.get("api", "protected")) + 1) % len(modes)]
+            pauth.set_conf(x, cf)
+        elif act == "prot":
+            for k in ("ckey", "ckey_json", "ta_pass", "ta_sig"):
+                cf.pop(k, None)
+            pauth.set_conf(x, cf)
+            pauth.ensure(x, kind)
+    await _apply(c, bot, p, change)
 
 
-@form("sec_pkey", "✏️ Свой ключ секретного пути", [
-    Field("key", "Пришли ключ (он же <code>X-Api-Key</code> и путь входа <code>https://панель/КЛЮЧ</code>): "
-                 "8–128 символов, латиница, цифры, <code>-</code> и <code>_</code>. Сообщение удалю.", secret=True)])
+@form("sec_pkey", "✏️ Путь входа в панель", [
+    Field("key", "Пришли путь входа (будет <code>https://панель/ПУТЬ</code>): 8–64 символа, латиница и цифры. "
+                 "Сообщение удалю.", secret=True)])
 async def sec_pkey_done(event, values, ctx):
-    key = values["key"].strip()
+    key = values["key"].strip().strip("/")
     if not re.match(proxy.KEY_RE, key):
-        return await say(event, "❌ Ключ: 8–128 символов из A-Z a-z 0-9 - _", kb([("🔁 Ещё раз", f"sec:pkey:{ctx['id']}")]))
-    await _apply_key(event, event.bot, await db.get(db.Panel, ctx["id"]), key)
+        return await say(event, "❌ Путь: 8–64 символа из A-Z a-z 0-9", kb([("🔁 Ещё раз", f"sec:pkey:{ctx['id']}")]))
+
+    def change(x):
+        x.cookie_enc = crypto.enc(key)
+    await _apply(event, event.bot, await db.get(db.Panel, ctx["id"]), change)
+
+
+@form("sec_pta", "🌐 Домен входа TinyAuth", [
+    Field("domain", "Домен страницы входа, например <code>auth.example.com</code> — тот же корневой домен, "
+                    "что у панели, A-запись на сервер панели:", "domain")])
+async def sec_pta_done(event, values, ctx):
+    p = await db.get(db.Panel, ctx["id"])
+    kind = proxy.kind_of(await _psrv(p))
+
+    def change(x):
+        if ctx.get("enable"):
+            x.protected = True
+        pauth.ensure(x, kind, ta_domain=values["domain"])
+    await _apply(event, event.bot, p, change)
+
+
+@router.callback_query(F.data.startswith("sec:pta:"))
+async def sec_pta(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "sec_pta", ctx={"id": int(c.data.split(":")[2])})
+
+
+@form("sec_pcred", "👤 Логин/пароль входа", [
+    Field("user", "Логин (латиница/цифры):", "slug"),
+    Field("pw", "Пароль (от 12 символов; «-» — сгенерировать). Сообщение удалю:", secret=True),
+])
+async def sec_pcred_done(event, values, ctx):
+    p = await db.get(db.Panel, ctx["id"])
+    pw = values["pw"].strip()
+    if pw == "-":
+        pw = pauth.new_route()
+    if len(pw) < 12 or "$" in pw or "\n" in pw or " " in pw:
+        return await say(event, "❌ Пароль: от 12 символов, без пробелов и <code>$</code>.",
+                         kb([("🔁 Ещё раз", f"sec:pcred:{p.id}")]))
+    kind = proxy.kind_of(await _psrv(p))
+
+    def change(x):
+        cf = pauth.conf(x)
+        cf.update({"user": values["user"], "pass": pw})
+        pauth.set_conf(x, cf)
+        pauth.ensure(x, kind)
+    # caddy-security берёт логин/пароль из .env только при создании базы портала → пересоздаём её (MFA заново)
+    await _apply(event, event.bot, p, change, reset_portal=kind == "caddy")
+
+
+@router.callback_query(F.data.startswith("sec:pcred:"))
+async def sec_pcred(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "sec_pcred", ctx={"id": int(c.data.split(":")[2])})
 
 
 @router.callback_query(F.data.startswith("sec:pkey:"))
 async def sec_pkey(c: CallbackQuery, state: FSMContext):
     await start_form(c, state, "sec_pkey", ctx={"id": int(c.data.split(":")[2])})
+

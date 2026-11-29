@@ -7,7 +7,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery
 
-from .. import crypto, db, scripts, xray
+from .. import crypto, db, pauth, proxy, scripts, xray
 from ..forms import Field, form, start_form
 from ..rw_api import RwError, for_panel, has_api
 from ..runner import run_task
@@ -58,7 +58,8 @@ async def panel_view(c: CallbackQuery):
         ("Сервер", f"{server.name} · {server.host}" if server else "не привязан"),
         ("Доступ к API", _api_label(p)),
         ("Прокси", (server.proxy or "caddy").capitalize() + " от бота" if p.managed_proxy and server else "не от бота"),
-        ("Секретный путь", "🔒 X-Api-Key" if p.protected else "выкл"),
+        ("Защита", ("🔒 " + ("Caddy with custom path" if pauth.conf(p).get("kind", "caddy") == "caddy" else "TinyAuth"))
+         if p.protected else "выкл"),
         ("Link Extractor", "✅" if p.link_extractor else "—"), ("Нод в боте", str(len(nodes))),
     ])
     text = card_html(card)
@@ -67,7 +68,8 @@ async def panel_view(c: CallbackQuery):
         [("🧬 Профили", f"pn:prof:{i}"), ("👥 Сквады", f"pn:sq:{i}")],
         [("🔗 Link Extractor", f"lx:v:{i}"), ("🧩 Модификации", f"mod:p:{i}")],
         [("🔑 Доступ к API", f"pn:api:{i}"), ("🖥 Сервер панели", f"pn:srv:{i}")],
-        [("🩹 Фикс reverse proxy", f"pn:fix:{i}"), ("⬆️ Обновления", f"upd:p:{i}")],
+        [("🩹 Фикс reverse proxy", f"pn:fix:{i}"), ("🔀 Caddy ⇄ Nginx", f"pn:sw:{i}")],
+        [("🔒 Защита панели", f"sec:p:{i}"), ("⬆️ Обновления", f"upd:p:{i}")],
         [("🗑 Убрать из бота", f"pn:del:{i}")],
         [("⬅️ Панели", "pn:list")]))
 
@@ -175,6 +177,71 @@ async def pn_fix(c: CallbackQuery):
                                                                         [("⬅️ К панели", f"pn:v:{p.id}")]))
     await c.answer("Чиню прокси…")
     await fix_proxy(c.bot, c.message.chat.id, server)
+
+
+# ------------------------------------------------------------------ 🔀 переход Caddy ⇄ Nginx
+@router.callback_query(F.data.startswith("pn:sw:"))
+async def pn_switch(c: CallbackQuery, state: FSMContext):
+    p = await db.get(db.Panel, c.data.split(":")[2])
+    server = await db.get(db.Server, p.server_id) if p.server_id else None
+    if not server:
+        return await show(c, "Сначала привяжи SSH-сервер панели.", kb([("🖥 Сервер панели", f"pn:srv:{p.id}")],
+                                                                     [("⬅️ К панели", f"pn:v:{p.id}")]))
+    cur = proxy.kind_of(server)
+    new = "nginx" if cur == "caddy" else "caddy"
+    panels = await db.all_(db.Panel, db.Panel.server_id == server.id)
+    need_ta = [x for x in panels if x.protected and not pauth.conf(x).get("ta_domain")]
+    if new == "nginx" and need_ta:
+        return await start_form(c, state, "pn_sw_ta", ctx={"id": need_ta[0].id, "back": p.id})
+    groups = (await proxy.plan(server, new)).groups
+    sites = "\n".join(f"• {x.domain}" + (" 🔒" if x.auth else "") for _, ss in groups for x in ss)
+    prot = ""
+    if any(x.protected for x in panels):
+        prot = ("\n\n🔒 Защита переедет: " + ("Caddy with custom path — вход <code>https://панель/путь</code>, "
+                                           "логин/пароль + MFA (привязать заново)." if new == "caddy" else
+                                           "TinyAuth — вход на своём домене тем же логином/паролем.")
+                + "\nX-Api-Key сменится — бот и Bedolaga получат новый сами.")
+    await show(c, f"🔀 <b>{cur.capitalize()} → {new.capitalize()}</b> на {h(server.name)}\n\n"
+                  f"Сайты:\n{h(sites)}{prot}\n\n"
+                  f"1. Бэкап и остановка {cur.capitalize()}.\n"
+                  f"2. Установка {new.capitalize()} ({'сертификаты сам' if new == 'caddy' else 'certbot, webroot'}) со всеми сайтами.\n"
+                  "3. Проверка панели. Не открылась — возвращаю как было.\n"
+                  "Сайты будут недоступны около минуты.",
+               kb([(f"🔀 Перейти на {new.capitalize()}", f"pn:swgo:{p.id}:{new}", "success")],
+                  [("⬅️ К панели", f"pn:v:{p.id}")]))
+
+
+@form("pn_sw_ta", "🌐 Домен входа TinyAuth", [
+    Field("domain", "На Nginx защита панели делается через TinyAuth (docs.rw) — ему нужен свой домен входа, "
+                    "например <code>auth.example.com</code> (тот же корневой домен, что у панели, A-запись на этот сервер):",
+          "domain")])
+async def pn_sw_ta_done(event, values, ctx):
+    p = await db.get(db.Panel, ctx["id"])
+    cf = pauth.conf(p)
+    cf["ta_domain"] = values["domain"]
+    pauth.set_conf(p, cf)
+    await db.save(p)
+    await say(event, f"✅ Домен входа: {h(values['domain'])}", kb([("➡️ Дальше", f"pn:sw:{ctx['back']}")]))
+
+
+@router.callback_query(F.data.startswith("pn:swgo:"))
+async def pn_switch_go(c: CallbackQuery):
+    _, _, pid, new = c.data.split(":")
+    p = await db.get(db.Panel, pid)
+    server = await db.get(db.Server, p.server_id)
+    await c.answer()
+    res = await proxy.apply(c.bot, c.message.chat.id, server, f"🔀 Переход на {new.capitalize()}", kind=new, takeover=True)
+    if not res or not res.ok:
+        return await say(c, "❌ Не получилось — вернул прежний прокси (лог выше).",
+                         kb([("🔁 Ещё раз", f"pn:sw:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
+    from .install import protect_text
+    p = await db.get(db.Panel, p.id)
+    if p.link_extractor:
+        from .. import le_api
+        await le_api.set_panel_domain(p)
+    await say(c, f"✅ Теперь на сервере {new.capitalize()}.\n" + protect_text(p) +
+                 f"Бэкап прежнего: <code>{h(res.marks.get('BACKUP', '—'))}</code>",
+              kb([("🖥 К панели", f"pn:v:{p.id}")]))
 
 
 # ------------------------------------------------------------------ сервер панели

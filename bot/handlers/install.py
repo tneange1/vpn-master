@@ -8,7 +8,7 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
 
-from .. import crypto, db, proxy, scripts
+from .. import pauth, crypto, db, proxy, scripts
 from ..forms import Field, form, start_form
 from ..rw_api import RwError, for_panel
 from ..runner import run_task
@@ -27,10 +27,6 @@ def strong_password(n: int = 20) -> str:
             return p
 
 
-def new_cookie() -> str:
-    return secrets.token_urlsafe(24).replace("-", "x").replace("_", "y")
-
-
 def fields_when(fields: list, cond) -> list:
     """Копия полей, которые показываются только при cond(values)."""
     out = []
@@ -43,8 +39,27 @@ def fields_when(fields: list, cond) -> list:
 PROXY_CHOICES = [("Caddy — сертификаты сам (рекомендую)", "caddy"), ("Nginx + certbot", "nginx")]
 
 
-def _login_url(domain: str, cookie: str | None) -> str:
-    return proxy.login_url(domain, cookie)
+PROTECT_HELP = ("Защитить панель как в docs.rw/security?\n"
+                "• Caddy — <i>Caddy with custom path</i>: вход <code>https://панель/путь</code>, логин/пароль + MFA;\n"
+                "• Nginx — <i>TinyAuth</i>: страница входа на своём домене.\n"
+                "API (этот бот, Bedolaga) ходит с заголовком <code>X-Api-Key</code> — ключ бот выпустит сам.")
+TA_FIELD_PROMPT = ("Домен страницы входа TinyAuth, например <code>auth.example.com</code> "
+                   "(тот же корневой домен, что у панели; A-запись на этот сервер):")
+
+
+def protect_text(p: db.Panel) -> str:
+    """Строки с доступом к защищённой панели."""
+    if not p.protected:
+        return "Защита: выкл\n"
+    c = pauth.conf(p)
+    kind = c.get("kind", "caddy")
+    t = (f"Защита: 🔒 {'Caddy with custom path' if kind == 'caddy' else 'TinyAuth (' + h(c.get('ta_domain') or '—') + ')'}"
+         f"{' + MFA' if kind == 'caddy' and c.get('mfa', True) else ''}\n"
+         f"Вход: <tg-spoiler>{h(pauth.login_url(p))}</tg-spoiler>\n"
+         f"Логин портала: <code>{h(c.get('user', '—'))}</code> · пароль: <tg-spoiler><code>{h(c.get('pass', '—'))}</code></tg-spoiler>\n")
+    if kind == "caddy" and c.get("mfa", True):
+        t += "<i>При первом входе портал попросит привязать MFA (Google Authenticator).</i>\n"
+    return t
 
 
 async def _pick_proxy(event, server: db.Server, wanted: str | None) -> str:
@@ -78,10 +93,8 @@ async def install_menu(c: CallbackQuery):
     Field("sub", "Домен страницы подписки, например <code>sub.example.com</code>:", "domain"),
     Field("admin", "Логин супер-админа (пароль сгенерирую сам):", optional=True, default="admin"),
     Field("proxy", "Reverse proxy:", "choice", choices=PROXY_CHOICES),
-    Field("protect", "Закрыть панель секретным путём (docs.rw/install/panel-security)?\n"
-                     "Браузер — по ссылке <code>https://панель/КЛЮЧ</code>, API — с заголовком <code>X-Api-Key: КЛЮЧ</code>, "
-                     "остальным — обрыв соединения.",
-          "choice", choices=[("🔒 Да, закрыть", True), ("Нет", False)]),
+    Field("protect", PROTECT_HELP, "choice", choices=[("🔒 Да, защитить", True), ("Нет", False)]),
+    Field("ta", TA_FIELD_PROMPT, "domain", when=lambda v: v.get("proxy") == "nginx" and v.get("protect")),
     Field("email", "E-mail для Let's Encrypt:", optional=True, default="", when=lambda v: v.get("proxy") == "nginx"),
 ])
 async def inst_rw_done(event, values, ctx):
@@ -90,7 +103,6 @@ async def inst_rw_done(event, values, ctx):
     except RuntimeError as e:
         return await say(event, f"❌ {h(e)}", kb([("🏠 Меню", "menu")]))
     admin_pass = strong_password()
-    cookie = new_cookie() if values.get("protect") else None
     panel = await db.save(db.Panel(
         name=values["name"], server_id=server.id, domain=values["domain"], sub_domain=values["sub"],
         api_url=f"https://{values['domain']}", admin_user=values["admin"] or "admin",
@@ -101,19 +113,20 @@ async def inst_rw_done(event, values, ctx):
     if token:
         panel.api_token_enc = crypto.enc(token)
     kind = await _pick_proxy(event, server, values.get("proxy"))
-    pres = await run_task(event.bot, chat_id(event), server, f"{kind.capitalize()}: панель и подписка",
-                          proxy.apply_script(kind, proxy.sname("panel", panel.id), proxy.panel_sites(panel, cookie),
-                                             values.get("email") or None))
-    if pres.ok and cookie:
-        panel.protected, panel.cookie_enc = True, crypto.enc(cookie)
+    if values.get("protect"):
+        panel.protected = True
+        pauth.ensure(panel, kind, ta_domain=values.get("ta"))
     panel = await db.save(panel)
-    text = (f"{'✅' if res.ok and pres.ok else '⚠️'} <b>Remnawave: {h(panel.name)}</b>\n"
-            f"Вход: <tg-spoiler>{h(_login_url(panel.domain, cookie if panel.protected else None))}</tg-spoiler>\n"
+    pres = await proxy.apply(event.bot, chat_id(event), server, f"{kind.capitalize()}: панель и подписка",
+                             kind=kind, email=values.get("email") or None)
+    panel = await db.get(db.Panel, panel.id)
+    text = (f"{'✅' if res.ok and pres and pres.ok else '⚠️'} <b>Remnawave: {h(panel.name)}</b>\n"
+            + protect_text(panel) +
             f"Подписка: https://{h(panel.sub_domain)}\n"
             f"Логин: <code>{h(panel.admin_user)}</code>\n"
             f"Пароль: <tg-spoiler><code>{h(admin_pass)}</code></tg-spoiler>\n"
             f"API-токен: {'<tg-spoiler><code>' + h(token) + '</code></tg-spoiler>' if token else '❌ не получен — задай вручную'}\n"
-            f"Прокси: {kind.capitalize()} · секретный путь: {'🔒 вкл' if panel.protected else 'выкл'}\n\n"
+            f"Прокси: {kind.capitalize()}\n\n"
             "Всё сохранено в БД (📇 Доступы → Панели).")
     await say(event, text, kb([("🖥 К панели", f"pn:v:{panel.id}")], [("🏠 Меню", "menu")]))
 
@@ -159,9 +172,10 @@ def _has_srv(v):
           when=lambda v: v.get("stack") == "panel_bot"),
     Field("proxy", "Настроить reverse proxy на сервере?\n"
                    "Бот забэкапит текущий прокси, поставит свой, проверит панель и при ошибке откатит.", "choice",
-          choices=[("🔒 Caddy + секретный путь", "caddy:1"), ("🔒 Nginx + секретный путь", "nginx:1"),
+          choices=[("🔒 Caddy + защита (docs.rw)", "caddy:1"), ("🔒 Nginx + TinyAuth (docs.rw)", "nginx:1"),
                    ("Caddy без защиты", "caddy:0"), ("Nginx без защиты", "nginx:0"),
                    ("Не трогать прокси", "skip")], when=_has_srv),
+    Field("ta", TA_FIELD_PROMPT, "domain", when=lambda v: v.get("proxy") == "nginx:1"),
     Field("email", "E-mail для Let's Encrypt:", optional=True, default="",
           when=lambda v: str(v.get("proxy", "")).startswith("nginx")),
 ])
@@ -189,8 +203,10 @@ async def inst_rwx_done(event, values, ctx):
     kind, protect = plan.split(":")
     await db.set_setting(f"rwx:{panel.id}", json.dumps({
         "kind": kind, "protect": protect == "1", "hooks": values.get("hooks") or None,
-        "cabinet": values.get("cabinet") or None, "email": values.get("email") or None}))
-    sites = [f"• панель {panel.domain}" + (" 🔒 секретный путь" if protect == "1" else "")]
+        "cabinet": values.get("cabinet") or None, "email": values.get("email") or None, "ta": values.get("ta")}))
+    sites = [f"• панель {panel.domain}" + (" 🔒 защита по docs.rw" if protect == "1" else "")]
+    if values.get("ta"):
+        sites.append(f"• вход TinyAuth {values['ta']}")
     if panel.sub_domain and panel.sub_local:
         sites.append(f"• подписка {panel.sub_domain} → " + ("Link Extractor" if panel.link_extractor else "subscription-page"))
     if panel.link_extractor:
@@ -224,28 +240,25 @@ async def rwx_go(c: CallbackQuery):
     kind = plan["kind"]
     if server.proxy and server.proxy != kind:
         kind = server.proxy
-    cookie = new_cookie() if plan["protect"] else None
-    groups = await proxy.server_groups(server, cookie_override={p.id: cookie})
-    domains = {x.domain for _, ss in groups for x in ss}
-    if plan.get("hooks") and plan["hooks"] not in domains:
-        groups.append((f"bedolaga-ext{p.id}", proxy.bedolaga_sites(plan["hooks"])))
-    if plan.get("cabinet") and plan["cabinet"] not in domains:
-        groups.append((f"cabinet-ext{p.id}", proxy.cabinet_sites(plan["cabinet"], "remnawave_bot:8080")))
+    if plan["protect"]:
+        p.protected = True
+        pauth.ensure(p, kind, ta_domain=plan.get("ta"))
+    else:
+        p.protected = False
+    extra = []
+    if plan.get("hooks"):
+        extra.append((f"bedolaga-ext{p.id}", proxy.bedolaga_sites(plan["hooks"])))
+    if plan.get("cabinet"):
+        extra.append((f"cabinet-ext{p.id}", proxy.cabinet_sites(plan["cabinet"], "remnawave_bot:8080")))
     await c.answer()
-    res = await run_task(c.bot, c.message.chat.id, server, f"Перенастройка прокси → {kind.capitalize()}",
-                         proxy.takeover_script(kind, groups, p.domain, cookie, plan.get("email")))
-    if not res.ok:
+    res = await proxy.apply(c.bot, c.message.chat.id, server, f"Перенастройка прокси → {kind.capitalize()}",
+                            kind=kind, override=[p], extra=extra, email=plan.get("email"), takeover=True)
+    if not res or not res.ok:
         return await say(c, "❌ Не получилось — старый прокси возвращён. Лог выше.",
                          kb([("🔁 Ещё раз", f"rwx:go:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
-    server.proxy = kind
-    await db.save(server)
-    p.managed_proxy = True
-    p.protected, p.cookie_enc = bool(cookie), crypto.enc(cookie) if cookie else None
-    p = await db.save(p)
     await db.set_setting(f"rwx:{p.id}", None)
-    await proxy.sync_bedolaga_token(c.bot, c.message.chat.id, p)
-    await say(c, f"✅ Прокси {kind.capitalize()} настроен.\n"
-                 f"Вход в панель: <tg-spoiler>{h(_login_url(p.domain, cookie))}</tg-spoiler>\n"
+    p = await db.get(db.Panel, p.id)
+    await say(c, f"✅ Прокси {kind.capitalize()} настроен.\n" + protect_text(p) +
                  f"Бэкап старого прокси: <code>{h(res.marks.get('BACKUP', '—'))}</code>",
               kb([("🖥 К панели", f"pn:v:{p.id}")]))
 
@@ -305,9 +318,8 @@ async def inst_bb_done(event, values, ctx):
         b.compose_file = res.marks["BEDOLAGA_COMPOSE"]
         b = await db.save(b)
     kind = await _pick_proxy(event, server, values.get("proxy"))
-    pres = await run_task(event.bot, chat_id(event), server, f"{kind.capitalize()}: {b.hooks_domain}",
-                          proxy.apply_script(kind, proxy.sname("bedolaga", b.id), proxy.bedolaga_sites(b.hooks_domain)))
-    await say(event, f"{'✅' if res.ok and pres.ok else '⚠️'} Bedolaga <b>{h(b.name)}</b>\n"
+    pres = await proxy.apply(event.bot, chat_id(event), server, f"{kind.capitalize()}: {b.hooks_domain}", kind=kind)
+    await say(event, f"{'✅' if res.ok and pres and pres.ok else '⚠️'} Bedolaga <b>{h(b.name)}</b>\n"
                      f"Вебхуки и API: https://{h(b.hooks_domain)}\n"
                      f"Сервер: {h(server.name)} ({'рядом с панелью, docker-compose.local' if local else 'отдельный'})\n"
                      "Web API токен сохранён (📇 Доступы → Боты).",
@@ -352,14 +364,12 @@ async def inst_cab_done(event, values, ctx):
                                                 hooks_domain=b.hooks_domain))
     r2 = await run_task(event.bot, chat_id(event), cab_srv, "Кабинет: фронтенд", scripts.cabinet_front(local=same))
     kind = await _pick_proxy(event, cab_srv, values.get("proxy"))
-    api = "remnawave_bot:8080" if same else f"https://{b.hooks_domain}"
-    r3 = await run_task(event.bot, chat_id(event), cab_srv, f"{kind.capitalize()}: {domain}",
-                        proxy.apply_script(kind, proxy.sname("cabinet", b.id), proxy.cabinet_sites(domain, api)))
-    ok = r1.ok and r2.ok and r3.ok
     if r2.ok:
         b.cabinet, b.cabinet_domain = True, domain
         await db.save(b)
         await db.set_setting(f"cabinet_srv:{b.id}", str(cab_srv.id))
+    r3 = await proxy.apply(event.bot, chat_id(event), cab_srv, f"{kind.capitalize()}: {domain}", kind=kind)
+    ok = r1.ok and r2.ok and bool(r3 and r3.ok)
     await say(event, f"{'✅' if ok else '⚠️'} Кабинет: https://{h(domain)} (сервер {h(cab_srv.name)})\n"
                      "Должен открыться вход через Telegram. Укажи домен в @BotFather → Bot Settings → Domain.",
               kb([("🏠 Меню", "menu")]))

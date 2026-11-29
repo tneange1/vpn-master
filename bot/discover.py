@@ -8,7 +8,7 @@
 import json
 import re
 
-from . import crypto, db, proxy, scripts
+from . import pauth, crypto, db, proxy, scripts
 from .runner import run_task
 from .ui import h, post
 
@@ -85,7 +85,7 @@ async def adopt(server: db.Server, info: dict) -> list[str]:
             p.link_extractor, changed = bool(info["le"]), True
         if info["foreign_key"] and not p.protected and re.match(proxy.KEY_RE, info["foreign_key"]):
             p.protected, p.cookie_enc, changed = True, crypto.enc(info["foreign_key"]), True
-            notes.append("🔒 Ключ секретного пути (X-Api-Key) взят из текущего Caddyfile")
+            notes.append("🔒 Панель была закрыта секретным путём — он станет путём входа (защита по docs.rw)")
         if changed:
             await db.save(p)
         notes.append(f"🖥 {h(p.domain)}: подписка {h(p.sub_domain or '—')}"
@@ -134,35 +134,29 @@ async def fix_proxy(bot, chat_id: int, server: db.Server) -> bool:
         await post(bot, chat_id, "❌ Не смог осмотреть сервер.")
         return False
     notes = await adopt(server, info)
-    groups = await proxy.server_groups(server)
-    if not groups:
-        await post(bot, chat_id, "\n".join(notes + ["", "Нечего проксировать: панели/бота/кабинета на сервере нет."]))
-        return False
     kind = server.proxy
     if not kind:
         img = (info["proxy"] or "").lower()
         kind = "nginx" if "nginx" in img and "caddy" not in img else "caddy"
-    panels = await db.all_(db.Panel, db.Panel.server_id == server.id)
-    check = panels[0].domain if panels else groups[0][1][0].domain
-    key = proxy.panel_cookie(panels[0]) if panels else None
-    site_list = "\n".join(f"• {x.domain} → {x.upstream}" + (" 🔒" if x.cookie else "") for _, ss in groups for x in ss)
+    pl = await proxy.plan(server, kind)
+    if not pl.groups:
+        await post(bot, chat_id, "\n".join(notes + ["", "Нечего проксировать: панели/бота/кабинета на сервере нет."]))
+        return False
+    if kind == "nginx" and any(p.protected and not pauth.conf(p).get("ta_domain") for p in pl.panels):
+        await post(bot, chat_id, "\n".join(notes) + "\n\n❌ Для защиты панели на Nginx нужен домен входа TinyAuth — "
+                                 "задай его в 🔒 Защита панели.")
+        return False
+    site_list = "\n".join(f"• {x.domain} → {x.upstream}" + (" 🔒" if x.auth else "") for _, ss in pl.groups for x in ss)
     await post(bot, chat_id, "\n".join(notes) + f"\n\n<b>Собираю {kind.capitalize()}:</b>\n{h(site_list)}")
-    res = await run_task(bot, chat_id, server, f"🩹 Фикс reverse proxy ({kind})",
-                         proxy.takeover_script(kind, groups, check, key, await db.setting("acme_email")))
-    if not res.ok:
+    res = await proxy.apply(bot, chat_id, server, f"🩹 Фикс reverse proxy ({kind})", kind=kind, takeover=True)
+    if not res or not res.ok:
         await post(bot, chat_id, "❌ Прокси не поднялся — прежний возвращён (лог выше).")
         return False
-    server.proxy = kind
-    await db.save(server)
-    for p in panels:
-        p.managed_proxy = True
-        p = await db.save(p)
-        await proxy.sync_bedolaga_token(bot, chat_id, p)
+    panels = await db.all_(db.Panel, db.Panel.server_id == server.id)
     lines = [f"✅ Reverse proxy исправлен ({kind.capitalize()})."]
     for p in panels:
-        k = proxy.panel_cookie(p)
-        lines.append(f"🖥 {h(p.domain)}: " + (f"вход <tg-spoiler>{h(proxy.login_url(p.domain, k))}</tg-spoiler>, "
-                                               f"API — заголовок <code>X-Api-Key</code>" if k else "без секретного пути"))
+        lines.append(f"🖥 {h(p.domain)}: " + (f"вход <tg-spoiler>{h(proxy.login_url(p))}</tg-spoiler>, "
+                                               "API — заголовок <code>X-Api-Key</code>" if p.protected else "без защиты"))
         if p.link_extractor:
             from . import le_api
             err = await le_api.set_panel_domain(p)

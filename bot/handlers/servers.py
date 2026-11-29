@@ -427,12 +427,12 @@ async def acc_panels(c: CallbackQuery):
 @router.callback_query(F.data.startswith("acc:p:"))
 async def acc_panel(c: CallbackQuery, bot: Bot):
     p = await db.get(db.Panel, c.data.split(":")[2])
-    cookie = crypto.dec(p.cookie_enc) if p.protected else None
-    login_url = f"https://{p.domain}/{cookie}" if cookie else f"https://{p.domain}"
-    text = (f"🖥 <b>{h(p.name)}</b>\n"
-            f"Вход: <tg-spoiler>{h(login_url)}</tg-spoiler>\n"
-            + (f"X-Api-Key: <tg-spoiler><code>{h(cookie)}</code></tg-spoiler>\n" if cookie else "") +
-            f"Логин: <code>{h(p.admin_user or '—')}</code>\n"
+    from .. import pauth
+    from .install import protect_text
+    xk = pauth.xkey(p)
+    text = (f"🖥 <b>{h(p.name)}</b>\n" + protect_text(p)
+            + (f"X-Api-Key: <tg-spoiler><code>{h(xk)}</code></tg-spoiler>\n" if xk else "") +
+            f"Логин панели: <code>{h(p.admin_user or '—')}</code>\n"
             f"Пароль: <tg-spoiler><code>{h(crypto.dec(p.admin_pass_enc) or '—')}</code></tg-spoiler>\n"
             f"API: <code>{h(p.api_url)}</code>\n"
             f"API-токен: <tg-spoiler><code>{h(crypto.dec(p.api_token_enc) or '—')}</code></tg-spoiler>\n\n"

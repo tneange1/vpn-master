@@ -201,9 +201,7 @@ async def lx_rm_ok(c: CallbackQuery, bot: Bot):
         if p.link_extractor and p.managed_proxy:
             p.link_extractor = False
             p = await db.save(p)
-            await run_task(bot, c.message.chat.id, server, "Маршруты прокси",
-                           proxy.apply_script(proxy.kind_of(server), proxy.sname("panel", p.id),
-                                          proxy.panel_sites(p, proxy.panel_cookie(p))))
+            await proxy.apply(bot, c.message.chat.id, server, "Маршруты прокси")
     m = await le_api.mod_for(p.id)
     if m:
         await db.delete(m)

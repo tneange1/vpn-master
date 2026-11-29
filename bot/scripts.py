@@ -69,114 +69,8 @@ VMEOF
 }
 
 caddy_ours(){ [ -f CADDYDIR/.vpn-master ]; }
-caddy_setup(){
-  need_docker
-  if [ -d CADDYDIR ] && ! caddy_ours; then move_foreign CADDYDIR; fi
-  if running nginx && [ -f NGINXDIR/.vpn-master ]; then echo "!! На сервере уже стоит Nginx от vpn-master — Caddy не ставлю"; return 5; fi
-  mkdir -p CADDYDIR/sites && cd CADDYDIR && touch .vpn-master
-  [ -f sites/_default.caddy ] || echo "# vpn-master" > sites/_default.caddy
-  cat > Caddyfile <<'VMEOF'
-{
-	servers {
-		trusted_proxies static private_ranges
-	}
-}
-import /etc/caddy/sites/*.caddy
-VMEOF
-  docker network inspect remnawave-network >/dev/null 2>&1 || docker network create remnawave-network >/dev/null
-  cat > docker-compose.yml <<'VMEOF'
-services:
-  caddy:
-    image: caddy:2
-    container_name: caddy
-    hostname: caddy
-    restart: always
-    ports:
-      - "0.0.0.0:80:80"
-      - "0.0.0.0:443:443"
-      - "0.0.0.0:443:443/udp"
-    networks:
-      - remnawave-network
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile
-      - ./sites:/etc/caddy/sites
-      - caddy-data:/data
-      - caddy-config:/config
-networks:
-  remnawave-network:
-    name: remnawave-network
-    external: true
-volumes:
-  caddy-data:
-  caddy-config:
-VMEOF
-  docker compose up -d
-}
 caddy_networks(){ proxy_networks caddy; }
-caddy_site(){ # имя; содержимое — stdin
-  local content; content=$(cat)
-  if running caddy && ! caddy_ours; then
-    echo "!! На сервере работает Caddy, который ставил не vpn-master. Добавь блок вручную:"; echo "$content"; return 3
-  fi
-  if ! (caddy_ours && running caddy); then caddy_setup || return $?; fi
-  printf '%s\n' "$content" > "CADDYDIR/sites/$1.caddy"
-  caddy_networks
-  if ! docker exec caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null; then
-    rm -f "CADDYDIR/sites/$1.caddy"; echo "!! Конфиг Caddy не прошёл проверку — сайт $1 не применён"; return 1
-  fi
-  docker exec caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
-  log "Caddy: сайт $1 применён"
-}
-
 nginx_ours(){ [ -f NGINXDIR/.vpn-master ]; }
-nginx_setup(){
-  need_docker
-  if [ -d NGINXDIR ] && ! nginx_ours; then move_foreign NGINXDIR; fi
-  if running caddy && caddy_ours; then echo "!! На сервере уже стоит Caddy от vpn-master — Nginx не ставлю"; return 5; fi
-  mkdir -p NGINXDIR/conf.d && cd NGINXDIR && touch .vpn-master
-  certbot_compose
-  cat > conf.d/00-default.conf <<'VMEOF'
-map $http_upgrade $vm_conn { default upgrade; '' close; }
-server {
-    listen 80 default_server;
-    server_name _;
-    location /.well-known/acme-challenge/ { root /var/www/certbot; }
-    location / { return 301 https://$host$request_uri; }
-}
-server {
-    listen 443 ssl default_server;
-    server_name _;
-    ssl_reject_handshake on;
-}
-VMEOF
-  docker network inspect remnawave-network >/dev/null 2>&1 || docker network create remnawave-network >/dev/null
-  cat > docker-compose.yml <<'VMEOF'
-services:
-  nginx:
-    image: nginx:stable-alpine
-    container_name: nginx
-    hostname: nginx
-    restart: always
-    ports:
-      - "0.0.0.0:80:80"
-      - "0.0.0.0:443:443"
-    networks:
-      - remnawave-network
-    volumes:
-      - ./conf.d:/etc/nginx/conf.d:ro
-      - CERTBOTDIR/certs:/etc/letsencrypt:ro
-      - CERTBOTDIR/www:/var/www/certbot:ro
-networks:
-  remnawave-network:
-    name: remnawave-network
-    external: true
-VMEOF
-  docker compose up -d
-  cat > /etc/cron.d/vpn-master-nginx-certs <<'VMEOF'
-0 3 * * 1 root cd CERTBOTDIR && docker compose run --rm certbot renew --webroot -w /var/www/certbot >> /var/log/vpn-master-certbot.log 2>&1 && docker exec nginx nginx -s reload
-VMEOF
-  chmod 644 /etc/cron.d/vpn-master-nginx-certs
-}
 nginx_cert(){ # имя "домены" — сертификат certbot webroot (nginx должен работать)
   local name="$1" domains="$2" args="" d mail
   certbot_compose
@@ -187,23 +81,6 @@ nginx_cert(){ # имя "домены" — сертификат certbot webroot (
   (cd CERTBOTDIR && docker compose run --rm -T certbot certonly --webroot -w /var/www/certbot \
      --non-interactive --agree-tos $mail --cert-name "$name" --expand $args </dev/null) || { echo "!! certbot не выдал сертификат для $domains"; return 4; }
 }
-vm_rm_site(){ rm -f "CADDYDIR/sites/$1.caddy" "NGINXDIR/conf.d/$1.conf"; }
-nginx_site(){ # имя "домены через пробел"; содержимое — stdin
-  local name="$1" domains="$2" content args="" d
-  content=$(cat)
-  if running nginx && ! nginx_ours; then
-    echo "!! На сервере работает Nginx, который ставил не vpn-master. Добавь блок вручную:"; echo "$content"; return 3
-  fi
-  if ! (nginx_ours && running nginx); then nginx_setup || return $?; fi
-  nginx_cert "$name" "$domains" || return 4
-  printf '%s\n' "$content" > "NGINXDIR/conf.d/$name.conf"
-  proxy_networks nginx
-  if ! docker exec nginx nginx -t; then
-    rm -f "NGINXDIR/conf.d/$name.conf"; echo "!! Конфиг Nginx не прошёл проверку — сайт $name не применён"; return 1
-  fi
-  docker exec nginx nginx -s reload
-  log "Nginx: сайт $name применён"
-}
 """.replace("CADDYDIR", CADDY_DIR).replace("NGINXDIR", NGINX_DIR).replace("CERTBOTDIR", CERTBOT_DIR) \
     .replace("BEDOLAGANET", BEDOLAGA_NET)
 
@@ -212,8 +89,6 @@ def _script(body: str) -> str:
     return PRELUDE + "\n" + body.strip() + "\n"
 
 
-def _heredoc_site(name: str, content: str) -> str:
-    return f"caddy_site {q(name)} <<'VMSITE'\n{content.rstrip()}\nVMSITE\n"
 
 
 def _compose_restart(path: str) -> str:
@@ -560,7 +435,7 @@ def bedolaga_install(*, bot_token: str, admin_ids: str, hooks_domain: str, rw_ur
         "REMNAWAVE_API_URL": rw_url, "REMNAWAVE_API_KEY": rw_key, "REMNAWAVE_AUTH_TYPE": "api_key",
         "POSTGRES_DB": "remnawave_bot", "POSTGRES_USER": "remnawave_user", "POSTGRES_PASSWORD": pg_pass,
     }
-    if rw_cookie:  # секретный путь панели: AUTH_TYPE=caddy → X-Api-Key = CADDY_TOKEN, плюс cookie
+    if rw_cookie:  # защита панели: AUTH_TYPE=caddy → X-Api-Key = CADDY_TOKEN
         env.update({"REMNAWAVE_AUTH_TYPE": "caddy", "REMNAWAVE_CADDY_TOKEN": rw_cookie, "REMNAWAVE_SECRET_KEY": ""})
     sets = "\n".join(f"set_env .env {k} {q(v)}" for k, v in env.items())
     return _script(f"""

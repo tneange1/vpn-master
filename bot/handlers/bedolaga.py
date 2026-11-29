@@ -1,5 +1,5 @@
 """🤖 Bedolaga Bot и Cabinet на серверах: подхват уже установленных, статус, логи, перезапуск, обновление,
-настройки .env, доступ к панели через секретный путь (X-Api-Key), кабинет."""
+настройки .env, доступ к панели через защиту (X-Api-Key), кабинет."""
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery
@@ -96,7 +96,7 @@ async def bd_view(c: CallbackQuery):
         ("Сервер", f"{s.name} · {s.host}" if s else "—"),
         ("Папка", f"{b.install_dir} · {b.compose_file}", "code"),
         ("Вебхуки / API", f"https://{b.hooks_domain}" if b.hooks_domain else "—"),
-        ("Панель", (p.domain + (" · 🔒 X-Api-Key" if p.protected else "")) if p else "—"),
+        ("Панель", (p.domain + (" · 🔒 защита, X-Api-Key" if p.protected else "")) if p else "—"),
         ("Кабинет", f"https://{b.cabinet_domain}" if b.cabinet else "—"),
         ("Админы", b.admin_ids or "—", "code"),
     ])
@@ -132,9 +132,9 @@ async def bd_access(c: CallbackQuery, bot: Bot):
         return await c.answer("Сначала выбери панель (🔗 Панель)", show_alert=True)
     await c.answer()
     await proxy.sync_bedolaga_token(bot, c.message.chat.id, p)
-    await say(c, "✅ Bedolaga получил доступ: " + ("REMNAWAVE_AUTH_TYPE=caddy, REMNAWAVE_CADDY_TOKEN = ключ "
-                                                  "секретного пути (уходит в X-Api-Key)." if p.protected else
-                                                  "секретного пути нет — AUTH_TYPE=api_key."),
+    await say(c, "✅ Bedolaga получил доступ: " + ("REMNAWAVE_AUTH_TYPE=caddy, REMNAWAVE_CADDY_TOKEN = API-ключ "
+                                                  "защиты (уходит в X-Api-Key)." if p.protected else
+                                                  "защиты нет — AUTH_TYPE=api_key."),
               kb([("⬅️ К боту", f"bd:v:{b.id}")]))
 
 

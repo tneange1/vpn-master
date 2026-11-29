@@ -74,8 +74,9 @@ class LE:
             raise LeError("Link Extractor на этой панели не подключён")
         self.url, self.name = conf["url"], panel.name
         headers = {"Authorization": f"Bearer {conf['token']}"}
-        if panel.protected and panel.cookie_enc:  # если идём через домен панели с секретным путём
-            headers["X-Api-Key"] = crypto.dec(panel.cookie_enc)
+        from . import pauth
+        if pauth.xkey(panel):  # если идём через домен панели с защитой
+            headers["X-Api-Key"] = pauth.xkey(panel)
         self.c = httpx.AsyncClient(headers=headers, timeout=60)
 
     async def __aenter__(self):

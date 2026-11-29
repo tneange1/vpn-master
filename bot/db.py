@@ -63,11 +63,12 @@ class Panel(Stamp, Base):
     admin_user: Mapped[str | None] = mapped_column(String(64))
     admin_pass_enc: Mapped[str | None] = mapped_column(Text)
     managed_proxy: Mapped[bool] = mapped_column(Boolean, default=False)  # Caddy ставил vpn-master
-    protected: Mapped[bool] = mapped_column(Boolean, default=False)  # секретная ссылка/cookie
+    protected: Mapped[bool] = mapped_column(Boolean, default=False)  # защита по docs.rw (pauth), путь входа — cookie_enc
     cookie_enc: Mapped[str | None] = mapped_column(Text)
     link_extractor: Mapped[bool] = mapped_column(Boolean, default=False)
     sub_local: Mapped[bool] = mapped_column(Boolean, default=True)  # страница подписки на сервере панели
     le_on_panel: Mapped[bool] = mapped_column(Boolean, default=True)  # страница экстрактора + пункт меню в панели
+    auth_enc: Mapped[str | None] = mapped_column(Text)  # защита панели (pauth): логин портала, MFA, X-Api-Key…
 
 
 class Node(Stamp, Base):
@@ -133,6 +134,7 @@ MIGRATIONS = [
     "ALTER TABLE servers ADD COLUMN IF NOT EXISTS proxy VARCHAR(16)",
     "ALTER TABLE panels ADD COLUMN IF NOT EXISTS sub_local BOOLEAN DEFAULT TRUE",
     "ALTER TABLE panels ADD COLUMN IF NOT EXISTS le_on_panel BOOLEAN DEFAULT TRUE",
+    "ALTER TABLE panels ADD COLUMN IF NOT EXISTS auth_enc TEXT",
 ]
 
 

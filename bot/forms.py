@@ -23,7 +23,7 @@ class FormSt(StatesGroup):
 class Field:
     key: str
     prompt: str
-    kind: str = "text"  # text | int | domain | ids | choice | raw
+    kind: str = "text"  # text | int | num | domain | ids | choice | raw | media (фото/видео → {"type","file_id",…})
     choices: Any = None  # list[(label, value)] | (values, ctx) -> list | async
     optional: bool = False
     default: Any = None
@@ -139,6 +139,16 @@ def _convert(f: Field, v: str):
         if not v.isdigit():
             raise ValueError("нужно число")
         return int(v)
+    if f.kind == "num":
+        try:
+            x = float(v.replace(",", ".").replace(" ", ""))
+        except ValueError:
+            raise ValueError("нужно число, например <code>1.5</code>") from None
+        if x < 0:
+            raise ValueError("число не может быть отрицательным")
+        return x
+    if f.kind == "media":
+        raise ValueError("пришли фото или видео (лучше файлом, без сжатия)")
     if f.kind == "domain":
         v = re.sub(r"^https?://", "", v.strip().lower()).strip("/")
         if not DOMAIN_RE.match(v):
@@ -196,11 +206,48 @@ async def on_text(m: Message, state: FSMContext):
     await _next(m, state)
 
 
+async def _media(m: Message, state: FSMContext, f: Field, value: dict):
+    try:
+        await m.delete()
+    except TelegramBadRequest:
+        pass
+    data = await state.get_data()
+    values = data["values"]
+    values[f.key] = value
+    await state.update_data(values=values)
+    await _next(m, state)
+
+
+@router.message(FormSt.filling, F.photo | F.video)
+async def on_photo(m: Message, state: FSMContext):
+    data = await state.get_data()
+    f: Field = FORMS[data["form"]].fields[data["idx"]]
+    if f.kind != "media":
+        await m.delete()
+        return await _reprompt(m, state, "тут нужен текст")
+    if m.photo:
+        p = m.photo[-1]
+        return await _media(m, state, f, {"type": "photo", "file_id": p.file_id, "name": "photo.jpg",
+                                          "mime": "image/jpeg", "w": p.width, "h": p.height})
+    v = m.video
+    return await _media(m, state, f, {"type": "video", "file_id": v.file_id, "name": v.file_name or "video.mp4",
+                                      "mime": v.mime_type or "video/mp4", "w": v.width, "h": v.height})
+
+
 @router.message(FormSt.filling, F.document)
 async def on_document(m: Message, state: FSMContext):
     """Файл вместо текста (например, приватный/публичный ключ)."""
     data = await state.get_data()
     f: Field = FORMS[data["form"]].fields[data["idx"]]
+    if f.kind == "media":
+        d = m.document
+        mime = d.mime_type or ""
+        if mime in ("image/jpeg", "image/png"):
+            return await _media(m, state, f, {"type": "photo", "file_id": d.file_id, "name": d.file_name or "photo.jpg", "mime": mime})
+        if mime == "video/mp4":
+            return await _media(m, state, f, {"type": "video", "file_id": d.file_id, "name": d.file_name or "video.mp4", "mime": mime})
+        await m.delete()
+        return await _reprompt(m, state, "нужен JPEG/PNG или MP4")
     if f.kind != "raw":
         await m.delete()
         return await _reprompt(m, state, "тут нужен текст, а не файл")
@@ -230,7 +277,7 @@ async def on_other(m: Message, state: FSMContext):
         await m.delete()
     except TelegramBadRequest:
         pass
-    await _reprompt(m, state, "жду текст (или файл, если просят ключ)")
+    await _reprompt(m, state, "жду текст (или файл, если просят)")
 
 
 @router.callback_query(FormSt.filling, F.data.startswith("f:c:"))

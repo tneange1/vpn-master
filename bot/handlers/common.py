@@ -21,6 +21,7 @@ async def main_card() -> Card:
         ("🖥 Серверов", str(await db.count(db.Server))), ("🌊 Панелей", str(await db.count(db.Panel))),
         ("🛰 Нод", str(await db.count(db.Node))), ("🤖 Ботов Bedolaga", str(await db.count(db.Bedolaga))),
         ("🔑 SSH-ключей", str(await db.count(db.SshKey))),
+        ("📣 Профилей Ads", str(await db.count(db.AdsProfile))),
     ], footer=f"версия {st.get('commit', '?')}" if st else None)
 
 
@@ -31,6 +32,7 @@ async def main_text() -> str:
 MAIN_KB = kb([("📦 Установка", "inst"), ("🛠 Управление", "mng")],
              [("🖥 Серверы", "srv:list"), ("🔑 SSH-ключи", "key:list")],
              [("📇 Доступы", "acc"), ("⚙️ Бот", "bot")],
+             [("📣 Telegram Ads", "ads", "primary")],
              [("❓ Помощь", "help")])
 
 
@@ -55,6 +57,8 @@ async def help_(c: CallbackQuery):
                   "с перенастройкой прокси.\n\n"
                   "<b>🖥 Серверы</b> — добавление (IP, пользователь, пароль или ключ), состояние, терминал, "
                   "безопасность: UFW, IPv6, ping, BBR, SSH-порт, вход по ключу/паролю.\n\n"
+                  "<b>📣 Telegram Ads</b> — профили с API-токенами (несколько аккаунтов), объявления: создание, пауза, бюджет, "
+                  "правка, копия в другой профиль, статистика, отчёты, связанные аккаунты, аудитории, пиксель.\n\n"
                   "<b>🛠 Управление</b>\n"
                   "• Панели: ноды (self-steal certbot + Nginx), хосты, профили Reality/Hysteria2, сквады\n"
                   "• Модификации: Link Extractor, Backup-Restore (на панель, свой бот), WARP (на ноду)\n"

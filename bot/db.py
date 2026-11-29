@@ -112,6 +112,15 @@ class Mod(Stamp, Base):
     secrets_enc: Mapped[str | None] = mapped_column(Text)
 
 
+class AdsProfile(Stamp, Base):
+    """Профиль Telegram Ads: свой API-токен (ads.telegram.org/account/api) — по одному на аккаунт/организацию."""
+    __tablename__ = "ads_profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    token_enc: Mapped[str] = mapped_column(Text)
+    account_id: Mapped[str | None] = mapped_column(String(64))  # выбранный связанный аккаунт (None — основной)
+
+
 class Setting(Base):
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)

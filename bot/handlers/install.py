@@ -1,6 +1,5 @@
 """Раздел 1: «Установка» — Remnawave, Bedolaga Bot, Bedolaga Cabinet, подключение существующей панели."""
 import dataclasses
-import json
 import secrets
 import string
 
@@ -10,11 +9,11 @@ from aiogram.types import CallbackQuery
 
 from .. import pauth, crypto, db, proxy, scripts
 from ..forms import Field, form, start_form
-from ..rw_api import RwError, for_panel
+from ..rw_api import RwError
 from ..runner import run_task
 from ..ui import chat_id, h, kb, say, show
 from .panels import ensure_api_token
-from .servers import SERVER_FIELDS, ensure_server
+from .servers import SERVER_FIELDS, ensure_server, server_fields, unprefix
 
 router = Router(name="install")
 
@@ -76,13 +75,12 @@ async def _pick_proxy(event, server: db.Server, wanted: str | None) -> str:
 @router.callback_query(F.data == "inst")
 async def install_menu(c: CallbackQuery):
     await show(c, "📦 <b>Установка</b>\n\n"
-                  "Перед установкой направь A-записи доменов на нужный сервер.\n"
-                  "Сервер выбираешь в первом шаге (или добавляешь новый: IP, пользователь, пароль или SSH-ключ).",
+                  "Перед установкой направь A-записи доменов на нужные серверы.\n"
+                  "Сервер выбираешь в первом шаге (или добавляешь новый: IP, пользователь, пароль или SSH-ключ).\n\n"
+                  "Ноды ставятся из панели: Управление → Панели → панель → 🛰 Ноды → ➕.\n"
+                  "Уже установленные панель или бот подключаются в «🛠 Управление».",
                kb([("🌊 Remnawave (панель + подписка)", "inst:rw")],
-                  [("🛰 Нода в панель (self-steal + Nginx)", "inst:node")],
-                  [("🤖 Bedolaga Bot", "inst:bb")],
-                  [("🗂 Bedolaga Cabinet", "inst:cab")],
-                  [("🔗 Подключить существующую панель", "inst:rwx")],
+                  [("🤖 Bedolaga Bot (+ кабинет)", "inst:bb")],
                   [("⬅️ Назад", "menu")]))
 
 
@@ -91,6 +89,13 @@ async def install_menu(c: CallbackQuery):
     Field("name", "Название панели (для себя):"),
     Field("domain", "Домен панели, например <code>panel.example.com</code>:", "domain"),
     Field("sub", "Домен страницы подписки, например <code>sub.example.com</code>:", "domain"),
+    Field("sub_where", "Куда поставить страницу подписки?", "choice",
+          choices=[("📍 На сервер панели", "here"), ("📦 На отдельный сервер", "other")]),
+] + server_fields("ss_", "🖥 <b>Сервер для страницы подписки</b>: выбери из списка или добавь новый.",
+                  lambda v: v.get("sub_where") == "other") + [
+    Field("le", "Поставить Link Extractor на сервер с подпиской?\n"
+                "(подписка будет идти через экстрактор; управление — в карточке панели)", "choice",
+          choices=[("🔗 Да", True), ("Нет", False)]),
     Field("admin", "Логин супер-админа (пароль сгенерирую сам):", optional=True, default="admin"),
     Field("proxy", "Reverse proxy:", "choice", choices=PROXY_CHOICES),
     Field("protect", PROTECT_HELP, "choice", choices=[("🔒 Да, защитить", True), ("Нет", False)]),
@@ -98,17 +103,24 @@ async def install_menu(c: CallbackQuery):
     Field("email", "E-mail для Let's Encrypt:", optional=True, default="", when=lambda v: v.get("proxy") == "nginx"),
 ])
 async def inst_rw_done(event, values, ctx):
+    here = values.get("sub_where", "here") == "here"
     try:
         server = await ensure_server(event, values)
+        sub_srv = server if here else await ensure_server(event, unprefix(values, "ss_"))
     except RuntimeError as e:
         return await say(event, f"❌ {h(e)}", kb([("🏠 Меню", "menu")]))
+    if sub_srv and sub_srv.id == server.id:
+        here = True
     admin_pass = strong_password()
     panel = await db.save(db.Panel(
         name=values["name"], server_id=server.id, domain=values["domain"], sub_domain=values["sub"],
         api_url=f"https://{values['domain']}", admin_user=values["admin"] or "admin",
-        admin_pass_enc=crypto.enc(admin_pass), managed_proxy=True, sub_local=True))
+        admin_pass_enc=crypto.enc(admin_pass), managed_proxy=True, sub_local=here))
+    if not here:
+        await db.set_setting(f"sub_srv:{panel.id}", str(sub_srv.id))
     res = await run_task(event.bot, chat_id(event), server, f"Установка Remnawave {panel.domain}",
-                         scripts.remnawave_install(panel.domain, panel.sub_domain, panel.admin_user, admin_pass))
+                         scripts.remnawave_install(panel.domain, panel.sub_domain, panel.admin_user, admin_pass,
+                                                   with_subpage=here))
     token = res.marks.get("RW_TOKEN")
     if token:
         panel.api_token_enc = crypto.enc(token)
@@ -117,12 +129,40 @@ async def inst_rw_done(event, values, ctx):
         panel.protected = True
         pauth.ensure(panel, kind, ta_domain=values.get("ta"))
     panel = await db.save(panel)
-    pres = await proxy.apply(event.bot, chat_id(event), server, f"{kind.capitalize()}: панель и подписка",
-                             kind=kind, email=values.get("email") or None)
+    email = values.get("email") or None
+    pres = await proxy.apply(event.bot, chat_id(event), server, f"{kind.capitalize()}: панель" + (" и подписка" if here else ""),
+                             kind=kind, email=email)
     panel = await db.get(db.Panel, panel.id)
-    text = (f"{'✅' if res.ok and pres and pres.ok else '⚠️'} <b>Remnawave: {h(panel.name)}</b>\n"
+    extra, ok = [], bool(res.ok and pres and pres.ok)
+    if not here:
+        if not token:
+            try:
+                token = await ensure_api_token(panel)
+            except RwError as e:
+                extra.append(f"⚠️ API-токен не получен: <code>{h(e)}</code>")
+        if token:
+            r2 = await run_task(event.bot, chat_id(event), sub_srv, f"Страница подписки {panel.sub_domain}",
+                                scripts.subpage_remote_install(panel.api_url, token, proxy.panel_cookie(panel)))
+            ok = ok and r2.ok
+            extra.append(f"📄 Страница подписки на {h(sub_srv.name)}" + ("" if r2.ok else " — ⚠️ ошибка, лог выше"))
+    if values.get("le"):
+        from .linkext import install_le
+        le_ok, line = await install_le(event.bot, chat_id(event), panel, sub_srv)
+        extra.append(line)
+        ok = ok and le_ok
+        panel = await db.get(db.Panel, panel.id)
+        if here or panel.protected:  # маршруты экстрактора / доступ экстрактора к API панели
+            await proxy.apply(event.bot, chat_id(event), server, "Прокси панели: Link Extractor", kind=kind)
+    if not here:
+        skind = await _pick_proxy(event, sub_srv, values.get("proxy"))
+        r3 = await proxy.apply(event.bot, chat_id(event), sub_srv, f"{skind.capitalize()}: подписка {panel.sub_domain}",
+                               kind=skind, email=email)
+        ok = ok and bool(r3 and r3.ok)
+    panel = await db.get(db.Panel, panel.id)
+    text = (f"{'✅' if ok else '⚠️'} <b>Remnawave: {h(panel.name)}</b>\n"
             + protect_text(panel) +
-            f"Подписка: https://{h(panel.sub_domain)}\n"
+            f"Подписка: https://{h(panel.sub_domain)}" + ("" if here else f" (сервер {h(sub_srv.name)})") + "\n"
+            + "".join(x + "\n" for x in extra) +
             f"Логин: <code>{h(panel.admin_user)}</code>\n"
             f"Пароль: <tg-spoiler><code>{h(admin_pass)}</code></tg-spoiler>\n"
             f"API-токен: {'<tg-spoiler><code>' + h(token) + '</code></tg-spoiler>' if token else '❌ не получен — задай вручную'}\n"
@@ -131,136 +171,9 @@ async def inst_rw_done(event, values, ctx):
     await say(event, text, kb([("🖥 К панели", f"pn:v:{panel.id}")], [("🏠 Меню", "menu")]))
 
 
-@router.callback_query(F.data == "inst:node")
-async def inst_node(c: CallbackQuery, state: FSMContext):
-    from ..rw_api import has_api
-    if not [p for p in await db.all_(db.Panel) if has_api(p)]:
-        return await show(c, "Сначала установи или подключи панель Remnawave (с доступом к API).",
-                          kb([("⬅️ Назад", "inst")]))
-    await start_form(c, state, "node_add")
-
-
 @router.callback_query(F.data == "inst:rw")
 async def inst_rw(c: CallbackQuery, state: FSMContext):
     await start_form(c, state, "inst_rw")
-
-
-# ------------------------------------------------------------------ подключение существующей панели
-def _has_srv(v):
-    return v.get("server") not in (None, "none")
-
-
-@form("inst_rwx", "🔗 Подключить существующую панель", [
-    Field("name", "Название панели (для себя):"),
-    Field("domain", "Домен панели:", "domain"),
-    Field("auth", "Как бот будет ходить в API панели?", "choice",
-          choices=[("🔑 API-токен", "token"), ("👤 Логин и пароль админа", "cred"), ("Оба", "both")]),
-    Field("token", "API-токен (Панель → Настройки → API-токены). Сообщение удалю:", secret=True,
-          when=lambda v: v.get("auth") in ("token", "both")),
-    Field("user", "Логин админа панели:", when=lambda v: v.get("auth") in ("cred", "both")),
-    Field("pw", "Пароль админа (сообщение удалю):", secret=True, when=lambda v: v.get("auth") in ("cred", "both")),
-] + SERVER_FIELDS + [
-    Field("stack", "Что стоит на сервере панели?", "choice",
-          choices=[("Только панель", "panel"), ("Панель + бот Bedolaga", "panel_bot")], when=_has_srv),
-    Field("sub_where", "Где страница подписки?", "choice",
-          choices=[("На этом же сервере", "here"), ("На отдельном сервере", "other"), ("Её нет", "none")]),
-    Field("sub", "Домен страницы подписки:", "domain", when=lambda v: v.get("sub_where") in ("here", "other")),
-    Field("le", "Стоит ли на сервере Link Extractor?", "choice", choices=[("Да", True), ("Нет", False)], when=_has_srv),
-    Field("hooks", "Домен вебхуков/API бота Bedolaga (чтобы прокси его не потерял):", "domain", optional=True,
-          default="", when=lambda v: v.get("stack") == "panel_bot"),
-    Field("cabinet", "Домен кабинета Bedolaga (если есть):", "domain", optional=True, default="",
-          when=lambda v: v.get("stack") == "panel_bot"),
-    Field("proxy", "Настроить reverse proxy на сервере?\n"
-                   "Бот забэкапит текущий прокси, поставит свой, проверит панель и при ошибке откатит.", "choice",
-          choices=[("🔒 Caddy + защита (docs.rw)", "caddy:1"), ("🔒 Nginx + TinyAuth (docs.rw)", "nginx:1"),
-                   ("Caddy без защиты", "caddy:0"), ("Nginx без защиты", "nginx:0"),
-                   ("Не трогать прокси", "skip")], when=_has_srv),
-    Field("ta", TA_FIELD_PROMPT, "domain", when=lambda v: v.get("proxy") == "nginx:1"),
-    Field("email", "E-mail для Let's Encrypt:", optional=True, default="",
-          when=lambda v: str(v.get("proxy", "")).startswith("nginx")),
-])
-async def inst_rwx_done(event, values, ctx):
-    try:
-        server = await ensure_server(event, values)
-    except RuntimeError as e:
-        return await say(event, f"❌ {h(e)}", kb([("🏠 Меню", "menu")]))
-    panel = db.Panel(name=values["name"], server_id=server.id if server else None, domain=values["domain"],
-                     sub_domain=values.get("sub"), sub_local=values.get("sub_where") == "here",
-                     api_url=f"https://{values['domain']}", api_token_enc=crypto.enc(values.get("token")),
-                     admin_user=values.get("user"), admin_pass_enc=crypto.enc(values.get("pw")),
-                     link_extractor=bool(values.get("le")), managed_proxy=False)
-    try:
-        async with for_panel(panel) as rw:
-            nodes = await rw.nodes()
-        status = f"✅ API отвечает, нод в панели: {len(nodes)}"
-    except RwError as e:
-        status = f"⚠️ API не ответил: <code>{h(e)}</code>"
-    panel = await db.save(panel)
-    plan = values.get("proxy")
-    if not server or not plan or plan == "skip":
-        return await say(event, f"Панель <b>{h(panel.name)}</b> добавлена.\n{status}",
-                         kb([("🖥 К панели", f"pn:v:{panel.id}"), ("🏠 Меню", "menu")]))
-    kind, protect = plan.split(":")
-    await db.set_setting(f"rwx:{panel.id}", json.dumps({
-        "kind": kind, "protect": protect == "1", "hooks": values.get("hooks") or None,
-        "cabinet": values.get("cabinet") or None, "email": values.get("email") or None, "ta": values.get("ta")}))
-    sites = [f"• панель {panel.domain}" + (" 🔒 защита по docs.rw" if protect == "1" else "")]
-    if values.get("ta"):
-        sites.append(f"• вход TinyAuth {values['ta']}")
-    if panel.sub_domain and panel.sub_local:
-        sites.append(f"• подписка {panel.sub_domain} → " + ("Link Extractor" if panel.link_extractor else "subscription-page"))
-    if panel.link_extractor:
-        sites.append("• /link-extractor/ → Link Extractor")
-    if values.get("hooks"):
-        sites.append(f"• бот {values['hooks']}")
-    if values.get("cabinet"):
-        sites.append(f"• кабинет {values['cabinet']}")
-    await say(event, f"Панель <b>{h(panel.name)}</b> добавлена.\n{status}\n\n"
-                     f"<b>План для {h(server.name)}</b> ({kind.capitalize()}):\n" + h("\n".join(sites)) + "\n\n"
-                     "1. Текущий прокси на 80/443 бэкаплю в <code>/opt/vpn-master-backup/</code> и останавлю.\n"
-                     "2. Ставлю свой и проверяю, что панель открывается.\n"
-                     "3. Если не открылась — возвращаю старый прокси.\n"
-                     "Панель может быть недоступна около минуты.",
-              kb([("✅ Настроить прокси", f"rwx:go:{panel.id}")], [("Позже", f"pn:v:{panel.id}")]))
-
-
-@router.callback_query(F.data == "inst:rwx")
-async def inst_rwx(c: CallbackQuery, state: FSMContext):
-    await start_form(c, state, "inst_rwx", ctx={"allow_none": True})
-
-
-@router.callback_query(F.data.startswith("rwx:go:"))
-async def rwx_go(c: CallbackQuery):
-    p = await db.get(db.Panel, c.data.split(":")[2])
-    server = await db.get(db.Server, p.server_id)
-    raw = await db.setting(f"rwx:{p.id}")
-    if not (server and raw):
-        return await c.answer("План устарел — подключи панель заново", show_alert=True)
-    plan = json.loads(raw)
-    kind = plan["kind"]
-    if server.proxy and server.proxy != kind:
-        kind = server.proxy
-    if plan["protect"]:
-        p.protected = True
-        pauth.ensure(p, kind, ta_domain=plan.get("ta"))
-    else:
-        p.protected = False
-    extra = []
-    if plan.get("hooks"):
-        extra.append((f"bedolaga-ext{p.id}", proxy.bedolaga_sites(plan["hooks"])))
-    if plan.get("cabinet"):
-        extra.append((f"cabinet-ext{p.id}", proxy.cabinet_sites(plan["cabinet"], "remnawave_bot:8080")))
-    await c.answer()
-    res = await proxy.apply(c.bot, c.message.chat.id, server, f"Перенастройка прокси → {kind.capitalize()}",
-                            kind=kind, override=[p], extra=extra, email=plan.get("email"), takeover=True)
-    if not res or not res.ok:
-        return await say(c, "❌ Не получилось — старый прокси возвращён. Лог выше.",
-                         kb([("🔁 Ещё раз", f"rwx:go:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
-    await db.set_setting(f"rwx:{p.id}", None)
-    p = await db.get(db.Panel, p.id)
-    await say(c, f"✅ Прокси {kind.capitalize()} настроен.\n" + protect_text(p) +
-                 f"Бэкап старого прокси: <code>{h(res.marks.get('BACKUP', '—'))}</code>",
-              kb([("🖥 К панели", f"pn:v:{p.id}")]))
 
 
 # ------------------------------------------------------------------ Bedolaga Bot
@@ -271,7 +184,7 @@ async def panel_choices(values, ctx):
 async def bot_where_choices(values, ctx):
     p = await db.get(db.Panel, values["panel"])
     srv = await db.get(db.Server, p.server_id) if p else None
-    rows = [(f"🖥 На сервер панели ({srv.name}) — по мануалу, в одной сети с панелью", "same")] if srv else []
+    rows = [(f"🖥 На сервер с панелью ({srv.name})", "same")] if srv else []
     return rows + [("📦 На отдельный сервер", "other")]
 
 
@@ -288,6 +201,10 @@ def _other(v):
     Field("token", "Токен бота от @BotFather (сообщение удалю):", secret=True),
     Field("admins", "Telegram ID админов через запятую:", "ids"),
     Field("hooks", "Домен для вебхуков/API бота, например <code>hooks.example.com</code>:", "domain"),
+    Field("cab", "Поставить к боту Bedolaga Cabinet (веб-кабинет с входом через Telegram)?", "choice",
+          choices=[("🗂 Да, рядом с ботом", True), ("Нет", False)]),
+    Field("cab_domain", "Домен кабинета, например <code>cabinet.example.com</code> (A-запись на сервер бота):",
+          "domain", when=lambda v: v.get("cab")),
 ])
 async def inst_bb_done(event, values, ctx):
     panel = await db.get(db.Panel, values["panel"])
@@ -317,13 +234,34 @@ async def inst_bb_done(event, values, ctx):
     if res.marks.get("BEDOLAGA_COMPOSE"):
         b.compose_file = res.marks["BEDOLAGA_COMPOSE"]
         b = await db.save(b)
+    ok, cab_line = res.ok, ""
+    if res.ok and values.get("cab"):
+        cab_ok = await _cabinet(event, b, server, server, values["cab_domain"])
+        ok = ok and cab_ok
+        cab_line = f"Кабинет: https://{h(values['cab_domain'])}" + ("" if cab_ok else " — ⚠️ ошибка, лог выше") + "\n" \
+                   "Укажи домен кабинета в @BotFather → Bot Settings → Domain (вход через Telegram).\n"
     kind = await _pick_proxy(event, server, values.get("proxy"))
     pres = await proxy.apply(event.bot, chat_id(event), server, f"{kind.capitalize()}: {b.hooks_domain}", kind=kind)
-    await say(event, f"{'✅' if res.ok and pres and pres.ok else '⚠️'} Bedolaga <b>{h(b.name)}</b>\n"
-                     f"Вебхуки и API: https://{h(b.hooks_domain)}\n"
+    ok = ok and bool(pres and pres.ok)
+    await say(event, f"{'✅' if ok else '⚠️'} Bedolaga <b>{h(b.name)}</b>\n"
+                     f"Вебхуки и API: https://{h(b.hooks_domain)}\n" + cab_line +
                      f"Сервер: {h(server.name)} ({'рядом с панелью, docker-compose.local' if local else 'отдельный'})\n"
                      "Web API токен сохранён (Управление → Bedolaga → 👁 Токены).",
-              kb([("🗂 Поставить кабинет", "inst:cab")], [("🏠 Меню", "menu")]))
+              kb([("🤖 К боту", f"bd:v:{b.id}")], [("🏠 Меню", "menu")]))
+
+
+async def _cabinet(event, b: db.Bedolaga, bot_srv: db.Server, cab_srv: db.Server, domain: str) -> bool:
+    """Кабинет: настройки бота + фронтенд. Прокси применяет вызывающий."""
+    same = bot_srv.id == cab_srv.id
+    r1 = await run_task(event.bot, chat_id(event), bot_srv, "Кабинет: настройки бота",
+                        scripts.cabinet_bot_env(compose_file=b.compose_file, cabinet_domain=domain,
+                                                hooks_domain=b.hooks_domain))
+    r2 = await run_task(event.bot, chat_id(event), cab_srv, "Кабинет: фронтенд", scripts.cabinet_front(local=same))
+    if r2.ok:
+        b.cabinet, b.cabinet_domain = True, domain
+        await db.save(b)
+        await db.set_setting(f"cabinet_srv:{b.id}", str(cab_srv.id))
+    return r1.ok and r2.ok
 
 
 @router.callback_query(F.data == "inst:bb")
@@ -359,24 +297,19 @@ async def inst_cab_done(event, values, ctx):
     if not same and not b.hooks_domain:
         return await say(event, "❌ Для кабинета на отдельном сервере нужен домен API бота (hooks).")
     domain = values["domain"]
-    r1 = await run_task(event.bot, chat_id(event), bot_srv, "Кабинет: настройки бота",
-                        scripts.cabinet_bot_env(compose_file=b.compose_file, cabinet_domain=domain,
-                                                hooks_domain=b.hooks_domain))
-    r2 = await run_task(event.bot, chat_id(event), cab_srv, "Кабинет: фронтенд", scripts.cabinet_front(local=same))
+    cab_ok = await _cabinet(event, b, bot_srv, cab_srv, domain)
     kind = await _pick_proxy(event, cab_srv, values.get("proxy"))
-    if r2.ok:
-        b.cabinet, b.cabinet_domain = True, domain
-        await db.save(b)
-        await db.set_setting(f"cabinet_srv:{b.id}", str(cab_srv.id))
     r3 = await proxy.apply(event.bot, chat_id(event), cab_srv, f"{kind.capitalize()}: {domain}", kind=kind)
-    ok = r1.ok and r2.ok and bool(r3 and r3.ok)
+    ok = cab_ok and bool(r3 and r3.ok)
     await say(event, f"{'✅' if ok else '⚠️'} Кабинет: https://{h(domain)} (сервер {h(cab_srv.name)})\n"
                      "Должен открыться вход через Telegram. Укажи домен в @BotFather → Bot Settings → Domain.",
               kb([("🏠 Меню", "menu")]))
 
 
-@router.callback_query(F.data == "inst:cab")
+@router.callback_query(F.data.startswith("inst:cab"))
 async def inst_cab(c: CallbackQuery, state: FSMContext):
     if not await db.all_(db.Bedolaga):
-        return await show(c, "Сначала установи Bedolaga Bot.", kb([("⬅️ Назад", "inst")]))
-    await start_form(c, state, "inst_cab")
+        return await show(c, "Сначала установи Bedolaga Bot.", kb([("⬅️ Назад", "bd:list")]))
+    parts = c.data.split(":")
+    preset = {"bot": int(parts[2])} if len(parts) > 2 and parts[2].isdigit() else None
+    await start_form(c, state, "inst_cab", preset=preset)

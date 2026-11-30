@@ -96,7 +96,71 @@ def _compose_restart(path: str) -> str:
 
 
 # ===================================================================== Remnawave
-def remnawave_install(domain: str, sub_domain: str, admin_user: str, admin_pass: str) -> str:
+SUBPAGE_COMPOSE = """services:
+  remnawave-subscription-page:
+    image: remnawave/subscription-page:latest
+    container_name: remnawave-subscription-page
+    hostname: remnawave-subscription-page
+    restart: always
+    env_file: .env
+    ports:
+      - "127.0.0.1:3010:3010"
+    networks:
+      - remnawave-network
+networks:
+  remnawave-network:
+    name: remnawave-network
+    external: true
+"""
+
+
+def _subpage_part(local: bool) -> str:
+    if not local:
+        return 'log "Страница подписки будет на отдельном сервере"\n'
+    return f"""log "Ставлю страницу подписки"
+mkdir -p /opt/remnawave/subscription && cd /opt/remnawave/subscription
+cat > docker-compose.yml <<'VMEOF'
+{SUBPAGE_COMPOSE}VMEOF
+set_env .env APP_PORT 3010
+set_env .env REMNAWAVE_PANEL_URL http://remnawave:3000
+if [ -n "$TOK" ]; then set_env .env REMNAWAVE_API_TOKEN "$TOK"; fi
+docker compose up -d
+"""
+
+
+def subpage_remote_install(panel_url: str, api_token: str, xkey: str | None) -> str:
+    """Страница подписки на отдельном сервере: ходит в панель по https, за защитой — с X-Api-Key."""
+    return _script(f"""
+need_docker
+docker network inspect remnawave-network >/dev/null 2>&1 || docker network create remnawave-network >/dev/null
+mkdir -p /opt/remnawave/subscription && cd /opt/remnawave/subscription
+cat > docker-compose.yml <<'VMEOF'
+{SUBPAGE_COMPOSE}VMEOF
+touch .env
+set_env .env APP_PORT 3010
+set_env .env REMNAWAVE_PANEL_URL {q(panel_url)}
+set_env .env REMNAWAVE_API_TOKEN {q(api_token)}
+set_env .env CADDY_AUTH_API_TOKEN {q(xkey or "")}
+chmod 600 .env
+docker compose pull -q 2>/dev/null || true
+docker compose up -d
+sleep 3
+docker ps --filter name=remnawave-subscription-page --format '{{{{.Names}}}}: {{{{.Status}}}}'
+""")
+
+
+def link_extractor_remote_fix(panel_url: str) -> str:
+    """Экстрактор не на сервере панели: API панели — по https (а не remnawave:3000)."""
+    return _script(f"""
+cd /opt/link-extractor
+set_env .env REMNAWAVE_API_URL {q(panel_url.rstrip("/"))}
+set_env .env PANEL_UPSTREAM_URL {q(panel_url.rstrip("/"))}
+docker compose up -d >/dev/null 2>&1
+log "Экстрактор ходит в панель по {panel_url}"
+""")
+
+
+def remnawave_install(domain: str, sub_domain: str, admin_user: str, admin_pass: str, with_subpage: bool = True) -> str:
     raw = "https://raw.githubusercontent.com/remnawave/backend/refs/heads/main"
     return _script(f"""
 need_docker
@@ -139,30 +203,7 @@ else
   log "Админ не создан (возможно, уже есть): $(echo "$RESP" | head -c 300)"
 fi
 
-log "Ставлю страницу подписки"
-mkdir -p /opt/remnawave/subscription && cd /opt/remnawave/subscription
-cat > docker-compose.yml <<'VMEOF'
-services:
-  remnawave-subscription-page:
-    image: remnawave/subscription-page:latest
-    container_name: remnawave-subscription-page
-    hostname: remnawave-subscription-page
-    restart: always
-    env_file: .env
-    ports:
-      - "127.0.0.1:3010:3010"
-    networks:
-      - remnawave-network
-networks:
-  remnawave-network:
-    name: remnawave-network
-    external: true
-VMEOF
-set_env .env APP_PORT 3010
-set_env .env REMNAWAVE_PANEL_URL http://remnawave:3000
-if [ -n "$TOK" ]; then set_env .env REMNAWAVE_API_TOKEN "$TOK"; fi
-docker compose up -d
-
+{_subpage_part(with_subpage)}
 """ + """
 log "Готово. Проверь DNS: A-записи доменов должны смотреть на этот сервер."
 docker ps --format 'table {{.Names}}\\t{{.Status}}'
@@ -541,6 +582,14 @@ BACKUP_RESTORE_UPDATE = _script("rw-backup update")
 
 WARP_INSTALL_CMD = "bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/install.sh)"
 WARP_UNINSTALL_CMD = "bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh)"
+# без терминала: язык ru, без WARP+ лицензии, watchdog по умолчанию (5 мин)
+WARP_INSTALL_AUTO = _script("""
+curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/install.sh -o /tmp/warp-native.sh
+printf '2\\n\\n\\n' | bash /tmp/warp-native.sh 2>&1 | sed -E 's/\\x1b\\[[0-9;]*m//g' | tail -40
+rm -f /tmp/warp-native.sh
+if systemctl is-active --quiet wg-quick@warp; then mark WARP ok; log "WARP работает"; else echo "!! wg-quick@warp не запущен"; exit 1; fi
+""")
+
 WARP_STATUS = _script("""
 systemctl is-active wg-quick@warp || true
 command -v wg >/dev/null && wg show warp 2>/dev/null | head -20 || echo "интерфейс warp не найден"
@@ -852,8 +901,15 @@ for c in $(docker ps --format '{{.Names}}'); do
   mark "CT$i" "$c|$img|$(lbl "$c" com.docker.compose.project.working_dir)|$(lbl "$c" com.docker.compose.project.config_files)|$nets|$ports"
   echo "контейнер: $c ($img)"
 done
-RWD=$(lbl remnawave com.docker.compose.project.working_dir); RWD=${RWD:-/opt/remnawave}
-for k in FRONT_END_DOMAIN SUB_PUBLIC_DOMAIN; do mark "RW_$k" "$(envv "$RWD/.env" $k)"; done
+PC=$(docker ps --format '{{.Names}} {{.Image}}' | awk '$2 ~ /remnawave\/backend/ {print $1; exit}')
+PC=${PC:-remnawave}
+[ "$PC" != remnawave ] && docker ps --format '{{.Names}}' | grep -qx "$PC" && mark RW_CT "$PC"
+RWD=$(lbl "$PC" com.docker.compose.project.working_dir); RWD=${RWD:-/opt/remnawave}
+for k in FRONT_END_DOMAIN SUB_PUBLIC_DOMAIN; do
+  v=$(envv "$RWD/.env" $k)
+  [ -n "$v" ] || v=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$PC" 2>/dev/null | grep "^$k=" | head -1 | cut -d= -f2-)
+  mark "RW_$k" "$v"
+done
 SPD=$(lbl remnawave-subscription-page com.docker.compose.project.working_dir)
 [ -n "$SPD" ] && mark SP_APP_PORT "$(envv "$SPD/.env" APP_PORT)"
 BOTC=$(docker ps --format '{{.Names}}' | grep -xE 'remnawave_bot|bedolaga_bot|remnawave-bedolaga-telegram-bot' | head -1 || true)

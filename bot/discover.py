@@ -34,7 +34,8 @@ def parse(marks: dict) -> dict:
 
     info = {
         "containers": cts,
-        "panel": "remnawave" if "remnawave" in names else None,
+        "panel": marks.get("RW_CT") or ("remnawave" if "remnawave" in names else None)
+        or find(lambda c: "remnawave/backend" in c["image"]),
         "subpage": find(lambda c: "subscription-page" in c["image"] or c["name"] == "remnawave-subscription-page"),
         "le": find(lambda c: c["name"] == "link-extractor"),
         "bot": marks.get("BD_CT") or None,

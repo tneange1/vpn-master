@@ -23,7 +23,8 @@ class RW:
         self.base = base_url.rstrip("/")
         self.token, self.username, self.password = token, username, password
         self.cache_key = f"{self.base}|{username}"
-        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1"}
+        # X-Remnawave-Client-Type: browser — без него панель не принимает JWT админа (только API-токены)
+        headers = {"X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1", "X-Remnawave-Client-Type": "browser"}
         cookies = None
         if cookie:  # защита панели (caddy-security / TinyAuth) → X-Api-Key
             headers["X-Api-Key"] = cookie[1]
@@ -98,8 +99,15 @@ class RW:
     async def keygen(self) -> str:
         return (await self._req("GET", "/api/keygen"))["pubKey"]
 
-    async def create_api_token(self, name: str = "vpn-master") -> str:
-        """Создать API-токен (нужен вход по логину/паролю)."""
+    async def create_api_token(self, name: str = "vpn-master", admin_jwt: str | None = None) -> str:
+        """Создать API-токен: нужен JWT админа (вход по логину/паролю или admin_jwt, подписанный через SSH)."""
+        if admin_jwt:
+            r = await self.c.post("/api/tokens", json={"tokenName": name},
+                                  headers={"Authorization": f"Bearer {admin_jwt}"})
+            if r.status_code >= 400:
+                raise RwError(f"POST /api/tokens → {r.status_code}: {r.text[:300]}")
+            data = r.json()
+            return (data.get("response") or data)["token"]
         if not (self.username and self.password):
             raise RwError("для создания API-токена нужен логин/пароль админа")
         self.token = None
@@ -178,3 +186,86 @@ def for_panel(panel: db.Panel) -> RW:
 
 def has_api(panel: db.Panel) -> bool:
     return bool(panel.api_token_enc or (panel.admin_user and panel.admin_pass_enc))
+
+
+# ------------------------------------------------------------------ JWT админа через SSH (без пароля)
+ADMIN_JWT_SCRIPT = r"""
+PC=$(docker ps --format '{{.Names}} {{.Image}}' | awk '$2 ~ /remnawave\/backend/ {print $1; exit}')
+[ -n "$PC" ] || { echo "!! контейнер панели (remnawave/backend) не найден"; exit 2; }
+ENVS=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$PC")
+SECRET=$(echo "$ENVS" | grep '^APP_SECRET=' | head -1 | cut -d= -f2-)
+DBURL=$(echo "$ENVS" | grep '^DATABASE_URL=' | head -1 | cut -d= -f2- | tr -d '"')
+[ -n "$SECRET" ] || { echo "!! APP_SECRET не найден в окружении $PC"; exit 2; }
+DBU=$(echo "$DBURL" | sed -E 's#^[a-z]+://([^:@]+).*#\1#')
+DBH=$(echo "$DBURL" | sed -E 's#^[^@]+@([^:/]+).*#\1#')
+DBN=$(echo "$DBURL" | sed -E 's#^.*/([^/?]+)(\?.*)?$#\1#')
+ROW=$(docker exec "$DBH" psql -U "$DBU" -d "$DBN" -tAc "select uuid||'|'||username from admin where role='ADMIN' order by created_at limit 1" 2>/dev/null)
+[ -n "$ROW" ] || { echo "!! не нашёл админа в базе ($DBH/$DBN)"; exit 2; }
+echo "##VM ADMIN=$ROW"
+echo "##VM SECRET=$(printf %s "$SECRET" | base64 -w0)"
+"""
+
+
+def sign_jwt(secret: str, payload: dict) -> str:
+    import base64
+    import hashlib
+    import hmac
+    import json
+
+    def b64(b: bytes) -> str:
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    head = b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = b64(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()
+    return f"{head}.{body}.{b64(sig)}"
+
+
+async def admin_jwt_via_ssh(panel: db.Panel) -> str:
+    """Подписать JWT первого админа секретом панели (APP_SECRET) — работает, даже если вход по паролю выключен.
+    Секрет не сохраняется и не попадает в логи."""
+    import base64
+    import time
+
+    from . import ssh
+    from .scripts import PRELUDE
+    server = await db.get(db.Server, panel.server_id) if panel.server_id else None
+    if not server:
+        raise RwError("панель не привязана к серверу — не могу взять секрет панели по SSH")
+    code, out = await ssh.run(server, PRELUDE + ADMIN_JWT_SCRIPT, timeout=60)
+    marks = dict(line[5:].split("=", 1) for line in out.splitlines() if line.startswith("##VM ") and "=" in line)
+    if code != 0 or "ADMIN" not in marks or "SECRET" not in marks:
+        err = [x for x in out.splitlines() if x.startswith("!!")]
+        raise RwError("SSH: " + (err[-1][3:] if err else f"код {code}"))
+    uuid, username = marks["ADMIN"].split("|", 1)
+    secret = base64.b64decode(marks["SECRET"]).decode()
+    now = int(time.time())
+    return sign_jwt(secret, {"username": username, "uuid": uuid, "role": "ADMIN", "iat": now, "exp": now + 600})
+
+
+async def issue_api_token(panel: db.Panel, name: str = "vpn-master") -> tuple[str, str]:
+    """Выпустить API-токен: логин/пароль, а если вход по паролю не прошёл (403, выключен) — JWT через SSH.
+    Возвращает (токен, каким способом)."""
+    errors = []
+    if panel.admin_user and panel.admin_pass_enc:
+        try:
+            async with for_panel(panel) as rw:
+                return await rw.create_api_token(name), "логин/пароль"
+        except RwError as e:
+            errors.append(f"логин/пароль: {e}")
+    if panel.server_id:
+        try:
+            jwt = await admin_jwt_via_ssh(panel)
+            k = None
+            from . import pauth
+            k = pauth.xkey(panel)
+            async with httpx.AsyncClient(base_url=panel.api_url.rstrip("/"), timeout=30, headers={
+                    "X-Forwarded-Proto": "https", "X-Forwarded-For": "127.0.0.1",
+                    "X-Remnawave-Client-Type": "browser", **({"X-Api-Key": k} if k else {})}) as c:
+                r = await c.post("/api/tokens", json={"tokenName": name}, headers={"Authorization": f"Bearer {jwt}"})
+            if r.status_code >= 400:
+                raise RwError(f"POST /api/tokens → {r.status_code}: {r.text[:300]}")
+            data = r.json()
+            return (data.get("response") or data)["token"], "SSH (секрет панели)"
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"через SSH: {e}")
+    raise RwError("; ".join(errors) or "нет ни логина/пароля, ни сервера панели")

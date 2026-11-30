@@ -120,7 +120,10 @@ def _caddy_site(s: Site) -> str:
         body += _caddy_routes(s, t, public=True)
         if api == "sub":
             body.append(f"route /api/sub* {{\n{t}{t}{_cp(s.upstream)}\n{t}}}")
-        body.append("route /api/* {\n" + ("" if api == "open" else f"{t}{t}authorize with panelpolicy{n}\n")
+        trusted = s.auth.get("trusted") or []
+        tr = (f"{t}{t}@vmtrusted remote_ip {' '.join(trusted)}\n{t}{t}{_cp(s.upstream, '@vmtrusted')}\n"
+              if trusted and api != "open" else "")
+        body.append("route /api/* {\n" + tr + ("" if api == "open" else f"{t}{t}authorize with panelpolicy{n}\n")
                     + f"{t}{t}{_cp(s.upstream)}\n{t}}}")
         body.append(f"route /{r}* {{\n{t}{t}authenticate with remnawaveportal{n}\n{t}}}")
         inner = [f"authorize with panelpolicy{n}"]
@@ -198,7 +201,7 @@ TA_LOCATION = ("    location = /tinyauth {\n"
 
 
 def _nginx_location(path: str, up: str, strip: bool, auth: bool, html_up: str | None = None,
-                    exact: bool = False) -> str:
+                    exact: bool = False, allow: list | None = None) -> str:
     host = _https(up)
     target = up if host else f"http://{up}"
     rewrite = f"        rewrite ^{re.escape(path)}(.*)$ /$1 break;\n" if strip else ""
@@ -206,7 +209,8 @@ def _nginx_location(path: str, up: str, strip: bool, auth: bool, html_up: str | 
     host_hdr = host if host else "$host"
     ssl = "        proxy_ssl_server_name on;\n" if host else ""
     hide = '        proxy_set_header X-Api-Key "";\n' if auth else ""
-    return (f"    location {'= ' if exact else ''}{path} {{\n{TA_AUTH if auth else ''}"
+    acl = ("        satisfy any;\n" + "".join(f"        allow {ip};\n" for ip in allow) + "        deny all;\n") if allow else ""
+    return (f"    location {'= ' if exact else ''}{path} {{\n{acl}{TA_AUTH if auth else ''}"
             f"        set $vm_up {target};\n{html}{rewrite}"
             f"        proxy_pass $vm_up;\n{ssl}"
             "        proxy_http_version 1.1;\n"
@@ -235,6 +239,8 @@ def render_nginx(cert_name: str, sites: list[Site]) -> str:
             locs += _nginx_location("/api/sub/", s.upstream, False, False)
         if auth and api == "open":
             locs += _nginx_location("/api/", s.upstream, False, False)
+        elif auth and (s.auth or {}).get("trusted"):
+            locs += _nginx_location("/api/", s.upstream, False, True, allow=s.auth["trusted"])
         locs += "".join(_nginx_location(r.prefix, r.upstream, r.strip, auth and not r.public, exact=r.exact)
                         for r in s.routes)
         locs += _nginx_location("/", s.upstream, False, auth, html_up=s.html_upstream)
@@ -452,9 +458,10 @@ def panel_sites(p: db.Panel, link_extractor: bool | None = None, ct: dict | None
     c = pauth.conf(p)
     auth = None
     if p.protected:
-        auth = {"id": p.id, "route": pauth.route(p), "mfa": c.get("mfa", True), "api": c.get("api", "protected")}
+        auth = {"id": p.id, "route": pauth.route(p), "mfa": c.get("mfa", True), "api": c.get("api", "protected"),
+                "trusted": (ct or {}).get("_trusted") or []}
     site = Site(p.domain, f"{ct.get('panel', 'remnawave')}:3000", auth=auth)
-    if le and p.le_on_panel is not False:
+    if le and p.le_on_panel is not False and p.sub_local:
         le_up = f"{ct.get('le', 'link-extractor')}:3020"
         site.html_upstream = le_up  # экстрактор встраивает пункт меню в панель
         site.routes = [Route("/link-extractor", le_up, exact=True), Route("/link-extractor/", le_up)]
@@ -519,7 +526,19 @@ async def plan(server: db.Server, kind: str | None = None, override: list | None
                     c["ta_users"], c["ta_sig"] = pauth.tinyauth_users(c), sig
                     pauth.set_conf(p, c)
                 ta = (c["ta_domain"], c["ta_users"])
-        groups.append((sname("panel", p.id), panel_sites(p, ct=ct)))
+        sub_srv = int(await db.setting(f"sub_srv:{p.id}") or 0)
+        pct = dict(ct)
+        if p.protected and p.link_extractor and sub_srv and not p.sub_local:
+            ip = await _ip_of(sub_srv)
+            if ip:
+                pct["_trusted"] = [ip]  # экстрактор на сервере подписки ходит в API панели без X-Api-Key
+        groups.append((sname("panel", p.id), panel_sites(p, ct=pct)))
+    for p in await db.all_(db.Panel):
+        if p.server_id != server.id and not p.sub_local and p.sub_domain \
+                and int(await db.setting(f"sub_srv:{p.id}") or 0) == server.id:
+            up = f"{ct.get('le', 'link-extractor')}:3020" if p.link_extractor \
+                else f"{ct.get('subpage', 'remnawave-subscription-page')}:3010"
+            groups.append((sname("sub", p.id), [Site(p.sub_domain, up)]))
     for b in await db.all_(db.Bedolaga):
         if b.server_id == server.id and b.hooks_domain:
             groups.append((sname("bedolaga", b.id), bedolaga_sites(b.hooks_domain, bot_ct)))
@@ -535,6 +554,24 @@ async def plan(server: db.Server, kind: str | None = None, override: list | None
         if ss:
             groups.append((name, ss))
     return Plan(kind, groups, panels, env, keys, ta, email or await db.setting("acme_email"))
+
+
+async def _ip_of(server_id: int) -> str | None:
+    import asyncio
+    import ipaddress
+    import socket
+    s = await db.get(db.Server, server_id)
+    if not s:
+        return None
+    try:
+        ipaddress.ip_address(s.host)
+        return s.host
+    except ValueError:
+        pass
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, socket.gethostbyname, s.host)
+    except OSError:
+        return None
 
 
 async def server_groups(server: db.Server) -> list[tuple[str, list[Site]]]:

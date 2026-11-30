@@ -50,7 +50,7 @@ async def set_panel_domain(panel: db.Panel) -> str | None:
 
 
 def default_url(panel: db.Panel) -> str:
-    host = panel.sub_domain if panel.sub_domain and panel.sub_local else panel.domain
+    host = panel.sub_domain or panel.domain  # экстрактор всегда стоит рядом со страницей подписки
     return f"https://{host}/link-extractor"
 
 

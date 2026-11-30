@@ -37,10 +37,10 @@ async def bd_list(c: CallbackQuery):
     srv = {x.id: x for x in await db.all_(db.Server)}
     rows = [[(f"🤖 {b.name} · " + (srv[b.server_id].name if b.server_id in srv else "⚠️ без сервера"), f"bd:v:{b.id}")]
             for b in await db.all_(db.Bedolaga)]
-    rows.append([("🔍 Найти на сервере", "bd:find"), ("📦 Установить", "inst:bb")])
+    rows.append([("🔗 Подключить существующего", "bd:conn"), ("📦 Установить", "inst:bb")])
     rows.append([("⬅️ Управление", "mng")])
-    await show(c, "🤖 <b>Bedolaga Bot и Cabinet</b>\n\n«Найти на сервере» подхватит уже установленного бота и кабинет "
-                  "(папка, compose, домены, токены из .env).", kb(*rows))
+    await show(c, "🤖 <b>Bedolaga Bot и Cabinet</b>\n\n«🔗 Подключить существующего» — укажи сервер, где бот уже стоит: "
+                  "найду контейнеры, папку, compose и .env (токены, домены, панель, кабинет) и добавлю сюда.", kb(*rows))
 
 
 @router.callback_query(F.data == "bd:find")
@@ -107,7 +107,7 @@ async def bd_view(c: CallbackQuery):
             [("🖥 Привязать к серверу", f"bd:srv:{i}", "danger")] if not s else [("🖥 Сервер бота", f"bd:srv:{i}")],
             [("🔄 Перезапуск", f"bd:rs:{i}"), ("⬆️ Обновления", f"upd:b:{i}")],
             [("⚙️ Настройки (.env)", f"bd:env:{i}"), ("🔑 Доступ к панели", f"bd:acc:{i}")],
-            [("🗂 Кабинет", f"bd:cab:{i}")] if b.cabinet else [("➕ Поставить кабинет", "inst:cab")],
+            [("🗂 Кабинет", f"bd:cab:{i}")] if b.cabinet else [("➕ Поставить кабинет", f"inst:cab:{i}")],
             [("🩹 Фикс reverse proxy", f"srv:fix:{b.server_id}"), ("🔗 Панель", f"bd:pn:{i}")],
             [("👁 Токены", f"acc:b:{i}"), ("🗑 Убрать из бота", f"bd:del:{i}")],
             [("⬅️ Боты", "bd:list")]]
@@ -294,3 +294,31 @@ async def bd_tokens(c: CallbackQuery, bot: Bot):
         f"Web API: <tg-spoiler><code>{h(crypto.dec(b.web_api_token_enc) or '—')}</code></tg-spoiler>\n\n"
         "<i>Удалю через 2 минуты.</i>")
     asyncio.create_task(_delete_later(bot, m.chat.id, m.message_id, 120))
+
+
+# ------------------------------------------------------------------ 🔗 подключить существующего бота
+@router.callback_query(F.data == "bd:conn")
+async def bd_conn(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "bd_conn")
+
+
+@form("bd_conn", "🔗 Подключить Bedolaga", _srv_fields())
+async def bd_conn_done(event, values, ctx):
+    from .servers import ensure_server
+    try:
+        s = await ensure_server(event, values)
+    except RuntimeError as e:
+        return await say(event, f"❌ {h(e)}", kb([("⬅️ Боты", "bd:list")]))
+    info = await discover.run_discover(event.bot, chat_id(event), s)
+    if info is None:
+        return await say(event, "❌ Не смог осмотреть сервер — лог выше.", kb([("⬅️ Боты", "bd:list")]))
+    if not info.get("bot"):
+        return await say(event, f"На <b>{h(s.name)}</b> не нашёл контейнер Bedolaga "
+                                "(remnawave_bot / bedolaga_bot). Поставить: «📦 Установить».",
+                         kb([("📦 Установить", "inst:bb"), ("⬅️ Боты", "bd:list")]))
+    notes = await discover.adopt(s, info)
+    bots = [b for b in await db.all_(db.Bedolaga) if b.server_id == s.id]
+    rows = [[(f"🤖 {b.name}", f"bd:v:{b.id}")] for b in bots]
+    rows.append([("⬅️ Боты", "bd:list")])
+    await say(event, f"✅ <b>Подключено с {h(s.name)}</b>\n" + "\n".join(notes) +
+                     "\n\nЕсли бот недоступен снаружи (502) — «🩹 Фикс reverse proxy» в карточке бота.", kb(*rows))

@@ -129,35 +129,52 @@ async def lx_install(c: CallbackQuery):
                kb([("🚀 Поехали", f"lx:instgo:{pid}")], [("⬅️ Назад", f"lx:v:{pid}")]))
 
 
-@router.callback_query(F.data.startswith("lx:instgo:"))
-async def lx_install_go(c: CallbackQuery, bot: Bot):
-    p = await db.get(db.Panel, _p(c.data))
-    server = await db.get(db.Server, p.server_id)
-    if not server:
-        return await c.answer("У панели нет SSH-сервера", show_alert=True)
-    await c.answer()
+async def install_le(bot: Bot, chat: int, p: db.Panel, server: db.Server) -> tuple[bool, str]:
+    """Ставит экстрактор на server (где страница подписки). Если это не сервер панели — экстрактор ходит в API
+    панели по https. Возвращает (ok, строка-итог). Прокси не трогает."""
     try:
         rw_token = await ensure_api_token(p)
     except RwError as e:
-        return await say(c, f"❌ Нужен API-токен панели: <code>{h(e)}</code>", kb([("🔑 Доступ к API", f"pn:api:{p.id}")]))
-    res = await run_task(bot, c.message.chat.id, server, "Установка Link Extractor", scripts.link_extractor_install(
-        panel_name=p.name, panel_domain=p.domain, sub_domain=p.sub_domain if p.sub_local else None,
+        return False, f"❌ Link Extractor: нужен API-токен панели — <code>{h(e)}</code>"
+    remote = server.id != p.server_id
+    res = await run_task(bot, chat, server, "Установка Link Extractor", scripts.link_extractor_install(
+        panel_name=p.name, panel_domain=p.domain, sub_domain=p.sub_domain,
         rw_token=rw_token, tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, proxy_auto=False))
     m = re.search(r"url=(\S*) token=(\S*)", res.marks.get("LE_RESULT", ""))
     if not (res.ok and m and m.group(2)):
-        return await say(c, "❌ Установка не удалась — лог выше.", kb([("🔁 Ещё раз", f"lx:instgo:{p.id}"), ("⬅️ Назад", f"lx:v:{p.id}")]))
+        return False, "❌ Link Extractor не установился — лог выше"
+    if remote:
+        await run_task(bot, chat, server, "Link Extractor → API панели", scripts.link_extractor_remote_fix(p.api_url))
     await le_api.save_conf(p, le_api.default_url(p), m.group(2), server.id)
     p.link_extractor = True
-    p = await db.save(p)
-    from ..discover import fix_proxy
-    await fix_proxy(bot, c.message.chat.id, server)  # домен подписки → экстрактор
+    p.le_on_panel = not remote  # пункт меню в панели — только когда экстрактор рядом с панелью
+    await db.save(p)
+    return True, "🔗 Link Extractor установлен" + (" (на сервере подписки)" if remote else "")
+
+
+@router.callback_query(F.data.startswith("lx:instgo:"))
+async def lx_install_go(c: CallbackQuery, bot: Bot):
+    p = await db.get(db.Panel, _p(c.data))
+    sid = int(await db.setting(f"sub_srv:{p.id}") or 0) if not p.sub_local else p.server_id
+    server = await db.get(db.Server, sid or p.server_id)
+    if not server:
+        return await c.answer("У панели нет SSH-сервера", show_alert=True)
+    await c.answer()
+    ok, line = await install_le(bot, c.message.chat.id, p, server)
+    if not ok:
+        return await say(c, line, kb([("🔁 Ещё раз", f"lx:instgo:{p.id}"), ("⬅️ Назад", f"lx:v:{p.id}")]))
+    p = await db.get(db.Panel, p.id)
+    for sv in {server.id, p.server_id}:
+        srv = await db.get(db.Server, sv)
+        if srv:
+            await proxy.apply(bot, c.message.chat.id, srv, "Маршруты прокси")
     try:
         async with await le_api.for_panel(p.id) as le:
             await le.call("GET", "/info", timeout=20)
-        ok = "✅ отвечает"
+        st = "✅ отвечает"
     except LeError as e:
-        ok = f"⚠️ пока не отвечает ({h(e)}) — проверь DNS/прокси"
-    await say(c, f"🎉 Link Extractor установлен · {ok}", kb([("🔗 Открыть", f"lx:v:{p.id}")]))
+        st = f"⚠️ пока не отвечает ({h(e)}) — проверь DNS/прокси"
+    await say(c, f"🎉 {line} · {st}", kb([("🔗 Открыть", f"lx:v:{p.id}")]))
 
 
 @form("lx_conn", "🔗 Подключить Link Extractor", [

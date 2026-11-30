@@ -79,6 +79,22 @@ SERVER_FIELDS = [
 ]
 
 
+def server_fields(prefix: str, prompt: str, cond) -> list:
+    """Второй «какой сервер» в той же форме: ключи с префиксом, показ только при cond(values)."""
+    import dataclasses
+    out = []
+    for i, f in enumerate(SERVER_FIELDS):
+        old = f.when
+        out.append(dataclasses.replace(
+            f, key=prefix + f.key, prompt=prompt if i == 0 else f.prompt,
+            when=lambda v, old=old: cond(v) and (old is None or old(unprefix(v, prefix)))))
+    return out
+
+
+def unprefix(values: dict, prefix: str) -> dict:
+    return {k[len(prefix):]: v for k, v in values.items() if k.startswith(prefix)}
+
+
 async def ensure_server(event, values) -> db.Server | None:
     """Возвращает сервер из values (существующий или создаёт новый). None — если «без SSH».
     Бросает RuntimeError, если подключиться не удалось."""

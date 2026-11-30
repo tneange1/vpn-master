@@ -9,7 +9,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery
 
 from .. import crypto, db, pauth, proxy, scripts, xray
 from ..forms import Field, form, start_form
-from ..rw_api import RwError, for_panel, has_api
+from ..rw_api import RwError, for_panel, has_api, issue_api_token
 from ..runner import run_task
 from ..ui import Card, card_html, chat_id, h, kb, say, show
 from .servers import SERVER_FIELDS, ensure_server, server_label
@@ -30,7 +30,7 @@ async def panel_list(c: CallbackQuery):
     srv = {s.id: s for s in await db.all_(db.Server)}
     rows = [[(f"🖥 {p.name} · " + (srv[p.server_id].name if p.server_id in srv else "⚠️ без сервера"), f"pn:v:{p.id}")]
             for p in panels]
-    rows.append([("➕ Установить", "inst:rw"), ("🔗 Подключить", "inst:rwx")])
+    rows.append([("🔗 Подключить существующую", "pn:conn"), ("📦 Установить", "inst:rw")])
     rows.append([("⬅️ Назад", "mng")])
     await show(c, f"🖥 <b>Панели</b> ({len(panels)})\nЧтобы управлять панелью (прокси, модификации, ноды, обновления), "
                   "привяжи её к серверу из «🖥 Серверы», где она установлена.", kb(*rows))
@@ -74,6 +74,49 @@ async def panel_view(c: CallbackQuery):
         [("🔒 Защита панели", f"sec:p:{i}"), ("⬆️ Обновления", f"upd:p:{i}")],
         [("🗑 Убрать из бота", f"pn:del:{i}")],
         [("⬅️ Панели", "pn:list")]))
+
+
+# ------------------------------------------------------------------ 🔗 подключить существующую панель
+@router.callback_query(F.data == "pn:conn")
+async def pn_conn(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "pn_conn")
+
+
+@form("pn_conn", "🔗 Подключить существующую панель", SERVER_FIELDS)
+async def pn_conn_done(event, values, ctx):
+    from .. import discover
+    try:
+        s = await ensure_server(event, values)
+    except RuntimeError as e:
+        return await say(event, f"❌ {h(e)}", kb([("⬅️ Панели", "pn:list")]))
+    info = await discover.run_discover(event.bot, chat_id(event), s)
+    if info is None:
+        return await say(event, "❌ Не смог осмотреть сервер — лог выше.", kb([("⬅️ Панели", "pn:list")]))
+    if not info.get("panel"):
+        return await say(event, f"На <b>{h(s.name)}</b> не нашёл контейнер панели (remnawave/backend).",
+                         kb([("📦 Установить панель", "inst:rw"), ("⬅️ Панели", "pn:list")]))
+    if not info.get("rw_front"):
+        return await say(event, "Нашёл панель, но в её .env нет <code>FRONT_END_DOMAIN</code> — не знаю домен.",
+                         kb([("⬅️ Панели", "pn:list")]))
+    notes = await discover.adopt(s, info)
+    panels = await db.all_(db.Panel, db.Panel.server_id == s.id)
+    for p in panels:
+        if not p.api_token_enc:
+            try:
+                tok, how = await issue_api_token(p)
+                p.api_token_enc = crypto.enc(tok)
+                await db.save(p)
+                notes.append(f"🔑 API-токен выпущен ({h(how)})")
+            except RwError as e:
+                notes.append(f"⚠️ API-токен не выпустил: <code>{h(str(e)[:200])}</code> — задай в «🔑 Доступ к API»")
+        notes.append(await _test(p))
+    if info.get("bot"):
+        notes.append("🤖 На сервере есть и Bedolaga — тоже подхвачен (Управление → Bedolaga)")
+    rows = [[(f"🖥 {p.name}", f"pn:v:{p.id}")] for p in panels]
+    rows.append([("⬅️ Панели", "pn:list")])
+    await say(event, f"✅ <b>Подключено с {h(s.name)}</b>\n" + "\n".join(notes) +
+                     "\n\nПрокси на сервере я не трогал. Чтобы бот им управлял — «🩹 Фикс reverse proxy» в карточке панели.",
+              kb(*rows))
 
 
 # ------------------------------------------------------------------ доступ к API
@@ -147,8 +190,7 @@ async def ensure_api_token(p: db.Panel) -> str:
     tok = crypto.dec(p.api_token_enc)
     if tok:
         return tok
-    async with for_panel(p) as rw:
-        tok = await rw.create_api_token("vpn-master")
+    tok, _ = await issue_api_token(p)
     p.api_token_enc = crypto.enc(tok)
     await db.save(p)
     return tok
@@ -157,16 +199,22 @@ async def ensure_api_token(p: db.Panel) -> str:
 @router.callback_query(F.data.startswith("pn:mktok:"))
 async def pn_mktok(c: CallbackQuery):
     p = await db.get(db.Panel, c.data.split(":")[2])
-    if not (p.admin_user and p.admin_pass_enc):
-        return await c.answer("Сначала задай логин и пароль", show_alert=True)
+    if not (p.admin_user and p.admin_pass_enc) and not p.server_id:
+        return await c.answer("Нужен логин/пароль админа или привязанный сервер панели", show_alert=True)
+    await c.answer("Выпускаю…")
     try:
-        async with for_panel(p) as rw:
-            tok = await rw.create_api_token("vpn-master")
+        tok, how = await issue_api_token(p)
     except RwError as e:
-        return await say(c, f"❌ <code>{h(e)}</code>")
+        return await say(c, f"❌ Не выпустил API-токен:\n<code>{h(e)}</code>\n\n"
+                            "Вход по паролю мог быть выключен в панели (Настройки → Аутентификация) или пароль в боте "
+                            "не совпадает. Если панель привязана к серверу, бот выпускает токен и без пароля — через SSH.",
+                      kb([("⬅️ Доступ к API", f"pn:api:{p.id}")]))
     p.api_token_enc = crypto.enc(tok)
-    await db.save(p)
-    await say(c, "✅ API-токен выпущен и сохранён.", kb([("⬅️ Доступ к API", f"pn:api:{p.id}")]))
+    p = await db.save(p)
+    server = await db.get(db.Server, p.server_id) if p.server_id else None
+    if server and p.sub_local:
+        await run_task(c.bot, c.message.chat.id, server, "Токен для страницы подписки", scripts.set_subpage_token(tok))
+    await say(c, f"✅ API-токен выпущен ({h(how)}) и сохранён.\n" + await _test(p), kb([("⬅️ Доступ к API", f"pn:api:{p.id}")]))
 
 
 # ------------------------------------------------------------------ 🩹 фикс reverse proxy
@@ -619,6 +667,8 @@ async def _specs_on(server_id: int) -> list[tuple[db.Node, scripts.NodeSpec]]:
           choices=[("✅ Да, BBR", True), ("Нет", False)], when=_has_hy2),
     Field("squad", "Внутренний сквад для инбаундов ноды:", "choice", choices=squad_choices),
     Field("country", "Код страны (2 буквы, напр. DE):", optional=True, default="XX"),
+    Field("warp", "Поставить на ноду WARP (Cloudflare, distillium/warp-native)?", "choice",
+          choices=[("Нет", "no"), ("🌐 Да — через WARP только AI и стриминг", "list"), ("🌐 Да — весь трафик через WARP", "all")]),
 ])
 async def node_add_done(event, values, ctx):
     p = await db.get(db.Panel, _pid(values, ctx))
@@ -700,11 +750,31 @@ async def node_add_done(event, values, ctx):
     panel_ip = await _resolve(panel_srv.host if panel_srv else p.domain)
     res = await run_task(event.bot, chat_id(event), server, f"Установка ноды {name} ({spec.ct})",
                          scripts.node_install(secret, spec, panel_ip, email))
+    if res.ok and values.get("warp") in ("list", "all"):
+        report.append(await _warp_auto(event, p, n, server, values["warp"] == "all"))
     await say(event, ("✅" if res.ok else "⚠️") + f" Нода <b>{h(name)}</b>\n" + "\n".join(report) +
               f"\n📦 Контейнер <code>{h(spec.ct)}</code> · {h(spec.dir)} · сертификат <code>{h(spec.cert)}</code>"
               + ("\n\nЧерез минуту нода станет 🟢. Проверь в подписке <code>flow=xtls-rprx-vision</code>." if res.ok else
                  "\n\nНода в панели создана, но установка на сервере не прошла — лог выше. Исправь и нажми «🛰 К ноде» → переустановить."),
               kb([("🛰 К ноде", f"nd:v:{n.id}"), ("🛰 Ноды", f"pn:nodes:{p.id}")]))
+
+
+async def _warp_auto(event, p: db.Panel, n: db.Node, server: db.Server, everything: bool) -> str:
+    """WARP-native без терминала + warp-out в профиль ноды."""
+    r = await run_task(event.bot, chat_id(event), server, f"WARP на {n.name}", scripts.WARP_INSTALL_AUTO, timeout=900)
+    if not r.ok:
+        return "⚠️ WARP не встал — лог выше (можно поставить из карточки ноды → 🌐 WARP)"
+    n.warp = True
+    await db.save(n)
+    if not await db.all_(db.Mod, db.Mod.kind == "warp", db.Mod.node_id == n.id):
+        await db.save(db.Mod(kind="warp", node_id=n.id, panel_id=n.panel_id, server_id=n.server_id))
+    try:
+        async with for_panel(p) as rw:
+            pr = await rw.profile(n.profile_uuid)
+            await rw.update_profile(n.profile_uuid, xray.add_warp(pr["config"], everything=everything))
+    except (RwError, KeyError) as e:
+        return f"🌐 WARP установлен, но warp-out в профиль не добавил: <code>{h(e)}</code>"
+    return "🌐 WARP установлен, warp-out в профиле: " + ("весь трафик" if everything else "AI и стриминг")
 
 
 async def _resolve(host: str) -> str | None:

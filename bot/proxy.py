@@ -548,6 +548,8 @@ async def plan(server: db.Server, kind: str | None = None, override: list | None
                 api = f"{bot_ct}:8080" if cab_srv == b.server_id else f"https://{b.hooks_domain}"
                 groups.append((sname("cabinet", b.id),
                                cabinet_sites(b.cabinet_domain, api, ct.get("cabinet", "cabinet_frontend"))))
+    if int(await db.setting("web_srv") or 0) == server.id and await db.setting("web_domain"):
+        groups.append(("vpnmaster", [Site(await db.setting("web_domain"), "vpn-master:8088")]))  # API расширения
     taken = {s.domain for s in _all(groups)}
     for name, ss in extra or []:
         ss = [s for s in ss if s.domain not in taken]

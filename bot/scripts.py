@@ -36,7 +36,7 @@ proxy_networks(){ # контейнер прокси: подключаем ко �
   for n in remnawave-network BEDOLAGANET bedolaga-cabinet_default; do
     if docker network inspect "$n" >/dev/null 2>&1; then docker network connect "$n" "$px" 2>/dev/null || true; fi
   done
-  for c in remnawave remnawave-subscription-page remnawave_bot cabinet_frontend link-extractor; do
+  for c in remnawave remnawave-subscription-page remnawave_bot cabinet_frontend link-extractor vpn-master; do
     running "$c" || continue
     for n in $(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$c"); do
       case "$n" in host|none|bridge) continue;; esac
@@ -1037,4 +1037,158 @@ for c in $(docker ps --format '{{.Names}}|{{.Image}}' | grep -i 'remnawave/node'
   echo "Нода: $c порт ${port:-?}"
   mark NODE "$c:${port:-2222}"
 done
+""")
+
+
+# ===================================================================== HTTPS-прокси для расширения (gost)
+PX_DIR = "/opt/vm-proxy"
+PX_IMAGE = "gogost/gost:latest"
+
+# сертификаты на сервере: /opt/certbot/certs (self-steal бота) и /etc/letsencrypt
+CERT_LIST = _script(r"""
+for root in /opt/certbot/certs /etc/letsencrypt; do
+  [ -d "$root/live" ] || continue
+  for d in "$root"/live/*/; do
+    [ -f "$d/fullchain.pem" ] || continue
+    n=$(basename "$d")
+    doms=$(openssl x509 -in "$d/fullchain.pem" -noout -ext subjectAltName 2>/dev/null | grep -oE 'DNS:[^,[:space:]]+' | sed 's/DNS://' | tr '\n' ' ')
+    end=$(openssl x509 -in "$d/fullchain.pem" -noout -enddate 2>/dev/null | cut -d= -f2)
+    echo "##VM CERT=$root|$n|$doms|$end"
+  done
+done
+true
+""")
+
+
+def px_install(*, slug: str, port: int, domain: str, cert_mode: str, cert_root: str, cert_name: str,
+               email: str | None, username: str, password: str) -> str:
+    d, ct = f"{PX_DIR}/{slug}", f"vm-proxy-{slug}"
+    mail = f"--email {q(email)}" if email else "--register-unsafely-without-email"
+    issue = ""
+    if cert_mode == "new":
+        issue = f"""
+certbot_compose
+if ! ss -ltnH 2>/dev/null | awk '{{print $4}}' | grep -qE '(^|:)80$'; then
+  log "Выпускаю сертификат {cert_name} ({domain}) — certbot standalone, как для self-steal"
+  command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active" && ufw allow 80/tcp >/dev/null
+  (cd {CERTBOT_DIR} && docker compose run --rm -T certbot certonly --standalone --non-interactive --agree-tos {mail} \\
+     --cert-name {q(cert_name)} -d {q(domain)} </dev/null) || {{ echo "!! certbot не выдал сертификат"; exit 4; }}
+elif nginx_ours && running nginx; then
+  VM_EMAIL={q(email or "")} nginx_cert {q(cert_name)} {q(domain)} || exit 4
+else
+  echo "!! Порт 80 занят не Nginx от бота — certbot не пройдёт проверку. Выбери существующий сертификат:"
+  ss -ltnp | grep -E ':80\\b' || true; exit 4
+fi
+"""
+    return _script(f"""
+need_docker
+D={d}; CT={ct}; PORT={port}
+if ss -ltnH 2>/dev/null | awk '{{print $4}}' | grep -qE "(^|:)$PORT$" && ! docker ps --format '{{{{.Names}}}}' | grep -qx "$CT"; then
+  echo "!! TCP-порт $PORT уже занят:"; ss -ltnp | grep -E ":$PORT\\\\b" || true; exit 3
+fi
+{issue}
+CERT={q(cert_root)}/live/{q(cert_name)}
+[ -f "$CERT/fullchain.pem" ] && [ -f "$CERT/privkey.pem" ] || {{ echo "!! нет сертификата в $CERT"; exit 4; }}
+mkdir -p "$D" && cd "$D"
+cat > gost.yaml <<'VMEOF'
+services:
+- name: vm-https
+  addr: ":{port}"
+  handler:
+    type: http
+    auther: vm-users
+  listener:
+    type: tls
+    tls:
+      certFile: /certs/live/{cert_name}/fullchain.pem
+      keyFile: /certs/live/{cert_name}/privkey.pem
+authers:
+- name: vm-users
+  file:
+    path: /etc/gost/users.txt
+  reload: 30s
+log:
+  level: warn
+VMEOF
+printf '%s %s\\n' {q(username)} {q(password)} > users.txt
+chmod 600 users.txt gost.yaml
+cat > docker-compose.yml <<'VMEOF'
+services:
+  gost:
+    image: {PX_IMAGE}
+    container_name: {ct}
+    restart: always
+    network_mode: host
+    command: ["-C", "/etc/gost/gost.yaml"]
+    volumes:
+      - ./gost.yaml:/etc/gost/gost.yaml:ro
+      - ./users.txt:/etc/gost/users.txt:ro
+      - {cert_root}:/certs:ro
+VMEOF
+cat > renew-check.sh <<'VMEOF'
+#!/bin/sh
+# сертификат обновился → перезапускаем прокси, чтобы он подхватил новый
+C={cert_root}/live/{cert_name}/fullchain.pem
+S=$(docker inspect -f '{{{{.State.StartedAt}}}}' {ct} 2>/dev/null) || exit 0
+[ "$(stat -Lc %Y "$C")" -gt "$(date -d "$S" +%s)" ] && docker restart {ct} >/dev/null
+exit 0
+VMEOF
+chmod +x renew-check.sh
+cat > /etc/cron.d/vpn-master-proxy-{slug} <<'VMEOF'
+15 1 28 * * root [ -d {CERTBOT_DIR} ] && cd {CERTBOT_DIR} && docker compose run --rm -T certbot renew >> /var/log/vpn-master-certbot.log 2>&1 </dev/null
+30 4 * * * root {d}/renew-check.sh
+VMEOF
+chmod 644 /etc/cron.d/vpn-master-proxy-{slug}
+command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active" && ufw allow {port}/tcp >/dev/null && log "UFW: открыл {port}/tcp"
+docker compose pull -q 2>/dev/null || true
+docker compose up -d
+sleep 3
+running {ct} || {{ docker logs --tail 30 {ct} 2>&1; echo "!! прокси не запустился"; exit 1; }}
+{PX_TEST.format(port=port, user=q(username), pw=q(password), domain=domain)}
+""")
+
+
+PX_TEST = """
+code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 15 --proxy https://127.0.0.1:{port} --proxy-insecure \\
+  --proxy-user {user}:{pw} https://www.gstatic.com/generate_204 || true)
+noauth=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 10 --proxy https://127.0.0.1:{port} --proxy-insecure \\
+  https://www.gstatic.com/generate_204 || true)
+end=$(echo | timeout 8 openssl s_client -connect 127.0.0.1:{port} -servername {domain} 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2)
+log "Проверка: с паролем → HTTP $code, без пароля → HTTP $noauth (ожидаю 204 и 407), сертификат до: ${{end:-?}}"
+[ "$code" = 204 ] && mark PX_OK 1 || echo "!! прокси не пропустил запрос с логином/паролем"
+"""
+
+
+def px_set_user(slug: str, username: str, password: str) -> str:
+    return _script(f"""
+cd {PX_DIR}/{slug} || {{ echo "!! нет {PX_DIR}/{slug}"; exit 2; }}
+printf '%s %s\\n' {q(username)} {q(password)} > users.txt
+log "Логин/пароль обновлены — gost подхватит их в течение 30 секунд"
+""")
+
+
+def px_cmd(slug: str, action: str, port: int = 0, user: str = "", pw: str = "", domain: str = "") -> str:
+    ct = f"vm-proxy-{slug}"
+    cmds = {
+        "restart": f"docker restart {ct} && docker ps --filter name={ct} --format '{{{{.Names}}}}: {{{{.Status}}}}'",
+        "stop": f"cd {PX_DIR}/{slug} && docker compose stop && echo остановлен",
+        "start": f"cd {PX_DIR}/{slug} && docker compose up -d && docker ps --filter name={ct} --format '{{{{.Names}}}}: {{{{.Status}}}}'",
+        "logs": f"docker logs --tail 80 {ct} 2>&1",
+        "update": f"cd {PX_DIR}/{slug} && docker compose pull -q && docker compose up -d && docker ps --filter name={ct}",
+        "remove": f"cd {PX_DIR}/{slug} 2>/dev/null && docker compose down; rm -rf {PX_DIR}/{slug} /etc/cron.d/vpn-master-proxy-{slug}; "
+                  f"command -v ufw >/dev/null 2>&1 && ufw delete allow {port}/tcp >/dev/null 2>&1; echo 'прокси удалён (сертификат оставил)'",
+        "test": PX_TEST.format(port=port, user=q(user), pw=q(pw), domain=domain),
+    }
+    return _script(cmds[action])
+
+
+# веб-сервер бота: что стоит на 80/443 и есть ли тут контейнер бота
+BOTWEB_PROBE = _script(r"""
+docker ps --format '{{.Names}}' | grep -qx vpn-master && mark BOT 1 || echo "!! контейнера vpn-master на этом сервере нет"
+if caddy_ours && running caddy; then mark PROXY caddy
+elif nginx_ours && running nginx; then mark PROXY nginx
+elif ss -ltnH 2>/dev/null | awk '{print $4}' | grep -qE '(^|:)(80|443)$'; then
+  mark PROXY foreign; ss -ltnp | grep -E ':(80|443)\b' | head -5
+else mark PROXY none; fi
+true
 """)

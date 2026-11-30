@@ -23,6 +23,7 @@ async def main_card() -> Card:
         ("🔑 SSH-ключей", str(await db.count(db.SshKey))),
         ("📣 Профилей Ads", str(await db.count(db.AdsProfile))),
         ("☁️ Cloudflare", str(await db.count(db.CfAccount))),
+        ("🧦 Прокси", str(await db.count(db.ProxyServer))),
     ], footer=f"версия {st.get('commit', '?')}" if st else None)
 
 
@@ -57,6 +58,8 @@ async def help_(c: CallbackQuery):
                   "Caddy/Nginx, защита по docs.rw) и Bedolaga Bot (с панелью или отдельно, кабинет по желанию).\n\n"
                   "<b>🖥 Серверы</b> — добавление (IP, пользователь, пароль или ключ), состояние, терминал, "
                   "безопасность: UFW, IPv6, ping, BBR, SSH-порт, вход по ключу/паролю.\n\n"
+                  "<b>🧦 Прокси-серверы</b> — HTTPS-прокси (TLS + логин/пароль) для браузерного расширения; "
+                  "бот отдаёт их список через свой веб-сервер (⚙️ Бот → 🌐 Веб-сервер).\n\n"
                   "<b>☁️ Cloudflare</b> — аккаунты (API Token или Global API Key), зоны, DNS-записи всех типов: добавить, "
                   "изменить, удалить, proxy вкл/выкл.\n\n"
                   "<b>📣 Telegram Ads</b> — профили с API-токенами (несколько аккаунтов), объявления: создание, пауза, бюджет, "
@@ -98,6 +101,7 @@ async def bot_menu(c: CallbackQuery):
     ver = f"<code>{h(st.get('commit', '?'))}</code> {h(st.get('subject', ''))}" if st else "updater не запущен"
     await show(c, f"⚙️ <b>Бот</b>\nВерсия: {ver}",
                kb([("💾 Бэкап бота", "bk"), ("🔄 Обновление", "su")],
+                  [("🌐 Веб-сервер (API для расширения)", "bw")],
                   [("🚚 Умный переезд на другой сервер", "mig", "primary")], [("⬅️ Меню", "menu")]))
 
 

@@ -81,6 +81,7 @@ async def install_menu(c: CallbackQuery):
                   "Уже установленные панель или бот подключаются в «🛠 Управление».",
                kb([("🌊 Remnawave (панель + подписка)", "inst:rw")],
                   [("🤖 Bedolaga Bot (+ кабинет)", "inst:bb")],
+                  [("🧦 Прокси-сервер (HTTPS для расширения)", "inst:px")],
                   [("⬅️ Назад", "menu")]))
 
 

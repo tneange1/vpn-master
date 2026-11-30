@@ -21,6 +21,7 @@ router = Router(name="panels")
 async def manage_menu(c: CallbackQuery):
     await show(c, "🛠 <b>Управление</b>",
                kb([("🖥 Панели", "pn:list"), ("🤖 Bedolaga", "bd:list")],
+                  [("🧦 Прокси-серверы", "px:list")],
                   [("⬅️ Назад", "menu")]))
 
 

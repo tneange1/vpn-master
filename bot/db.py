@@ -130,6 +130,23 @@ class CfAccount(Stamp, Base):
     email: Mapped[str | None] = mapped_column(String(255))  # задан — значит Global API Key
 
 
+class ProxyServer(Stamp, Base):
+    """HTTPS-прокси (gost, TLS + логин/пароль) для браузерного расширения."""
+    __tablename__ = "proxy_servers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    slug: Mapped[str] = mapped_column(String(40))  # папка /opt/vm-proxy/<slug>, контейнер vm-proxy-<slug>
+    server_id: Mapped[int | None] = mapped_column(ForeignKey("servers.id", ondelete="SET NULL"))
+    country: Mapped[str | None] = mapped_column(String(8))
+    domain: Mapped[str] = mapped_column(String(255))
+    port: Mapped[int] = mapped_column(Integer)
+    cert_root: Mapped[str] = mapped_column(String(255))  # /opt/certbot/certs или /etc/letsencrypt
+    cert_name: Mapped[str] = mapped_column(String(255))
+    username: Mapped[str] = mapped_column(String(64))
+    password_enc: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+
+
 class Setting(Base):
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)

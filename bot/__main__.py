@@ -10,7 +10,7 @@ from aiogram.types import BotCommand
 
 from . import config, crypto, db, forms, runtime
 from .ui import CTX, SCREENS
-from .handlers import ads, bedolaga, cf, common, install, keys, linkext, mods, panels, security, servers, updates
+from .handlers import ads, bedolaga, cf, common, pxs, install, keys, linkext, mods, panels, security, servers, updates
 
 
 class LiveMessage(BaseMiddleware):
@@ -59,7 +59,7 @@ async def main() -> None:
     # порядок важен: терминал и формы ловят текст раньше остальных
     dp.include_routers(common.router, forms.router, install.router, panels.router, mods.router,
                        security.router, updates.router, bedolaga.router, servers.router, keys.router,
-                       linkext.router, ads.router, cf.router)
+                       linkext.router, ads.router, cf.router, pxs.router)
     await bot.set_my_commands([BotCommand(command="menu", description="Главное меню"),
                                BotCommand(command="cancel", description="Отменить ввод"),
                                BotCommand(command="term", description="Терминал на сервере (открыть/закрыть)")])
@@ -70,6 +70,11 @@ async def main() -> None:
         await asyncio.Event().wait()
     runtime.dp = dp
     asyncio.create_task(common.autobackup_loop(bot))
+    try:
+        from . import webapi
+        await webapi.start()
+    except Exception:  # noqa: BLE001
+        logging.exception("веб-сервер API расширения не запустился")
     await common.notify_if_updated(bot)
     try:
         await bot.send_message(config.OWNER_ID, "🛰 VPN Master запущен. /menu")

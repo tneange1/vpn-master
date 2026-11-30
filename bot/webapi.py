@@ -3,10 +3,12 @@
 Слушает 0.0.0.0:8088 внутри контейнера vpn-master (на хосте — 127.0.0.1:8088). Снаружи доступен через
 reverse proxy бота (Caddy/Nginx) по https://<домен>/ — настраивается в «⚙️ Бот → 🌐 Веб-сервер».
 
-Авторизация: Authorization: Bearer <ключ> (или X-Api-Key: <ключ>). Ключ — в боте, можно перевыпустить.
+Авторизация: Authorization: Bearer <ключ> (или X-Api-Key). Ключей несколько: только чтение, лимит в минуту,
+отзыв; в базе хранится только sha256.
 """
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import logging
@@ -25,19 +27,107 @@ CHECK_EVERY = 300
 STATUS: dict[int, dict] = {}  # proxy id → {"online", "latency_ms", "checked_at", "error"}
 
 
-async def api_key() -> str:
-    """Ключ API расширения (создаётся при первом обращении)."""
-    raw = await db.setting("webapi_key")
-    if raw:
-        return crypto.dec(raw)
+# ------------------------------------------------------------------ ключи (только чтение, лимит, отзыв)
+# Храним только sha256 ключа: сам ключ показывается один раз при создании.
+# Все эндпоинты — GET: ключ ничего не может изменить, только прочитать список прокси.
+DEFAULT_RPM = 60
+FAIL_LIMIT = 20  # неверных ключей с одного IP за минуту → 429
+_KEYS: list[dict] | None = None
+_HITS: dict[str, list[float]] = {}
+_FAILS: dict[str, list[float]] = {}
+_DIRTY = False
+
+
+def _hash(k: str) -> str:
+    return hashlib.sha256(k.encode()).hexdigest()
+
+
+async def keys() -> list[dict]:
+    """[{id, name, hash, prefix, rpm, revoked, created, last_used, uses}]. Старый единственный ключ
+    (webapi_key) переносится сюда как есть — значение не меняется."""
+    global _KEYS
+    if _KEYS is None:
+        raw = await db.setting("webapi_keys")
+        _KEYS = json.loads(crypto.dec(raw)) if raw else []
+        old = await db.setting("webapi_key")
+        if old:
+            k = crypto.dec(old)
+            if not any(x["hash"] == _hash(k) for x in _KEYS):
+                _KEYS.append(_new_rec("Расширение (текущий ключ)", k, DEFAULT_RPM))
+            await _save()
+            await db.set_setting("webapi_key", None)
+    return _KEYS
+
+
+def _new_rec(name: str, key: str, rpm: int) -> dict:
+    return {"id": secrets.token_hex(4), "name": name[:60], "hash": _hash(key), "prefix": key[:10],
+            "rpm": rpm, "revoked": False, "created": time.time(), "last_used": None, "last_ip": None, "uses": 0}
+
+
+async def _save() -> None:
+    global _DIRTY
+    await db.set_setting("webapi_keys", crypto.enc(json.dumps(_KEYS or [])))
+    _DIRTY = False
+
+
+async def create_key(name: str, rpm: int = DEFAULT_RPM) -> str:
+    """Новый ключ только для чтения. Возвращает сам ключ — больше его нигде не увидеть."""
     k = "vmx_" + secrets.token_urlsafe(32)
-    await db.set_setting("webapi_key", crypto.enc(k))
+    (await keys()).append(_new_rec(name, k, rpm))
+    await _save()
     return k
 
 
-async def rotate_key() -> str:
-    await db.set_setting("webapi_key", None)
-    return await api_key()
+async def update_key(kid: str, **fields) -> dict | None:
+    for x in await keys():
+        if x["id"] == kid:
+            x.update(fields)
+            await _save()
+            return x
+    return None
+
+
+async def delete_key(kid: str) -> None:
+    global _KEYS
+    _KEYS = [x for x in await keys() if x["id"] != kid]
+    await _save()
+
+
+def _window(store: dict, k: str, now: float) -> list[float]:
+    q = [t for t in store.get(k, []) if now - t < 60]
+    store[k] = q
+    return q
+
+
+async def authorize(given: str, ip: str) -> tuple[int, str | None]:
+    """→ (HTTP-код, ошибка). 200 — можно."""
+    global _DIRTY
+    now = time.time()
+    if len(_window(_FAILS, ip, now)) >= FAIL_LIMIT:
+        return 429, "TOO_MANY_FAILED_ATTEMPTS"
+    rec = next((x for x in await keys() if given and hmac.compare_digest(x["hash"], _hash(given))), None)
+    if not rec or rec.get("revoked"):
+        _FAILS[ip].append(now)
+        return 401, "REVOKED" if rec else "UNAUTHORIZED"
+    hits = _window(_HITS, rec["id"], now)
+    if len(hits) >= int(rec.get("rpm") or DEFAULT_RPM):
+        return 429, "RATE_LIMIT"
+    hits.append(now)
+    rec["uses"] = int(rec.get("uses") or 0) + 1
+    rec["last_used"], rec["last_ip"] = now, ip
+    _DIRTY = True
+    return 200, None
+
+
+async def flush_loop() -> None:
+    """Счётчики использования пишем в базу раз в минуту, а не на каждый запрос."""
+    while True:
+        await asyncio.sleep(60)
+        if _DIRTY:
+            try:
+                await _save()
+            except Exception:  # noqa: BLE001
+                log.exception("сохранение ключей")
 
 
 def _iso(ts: float | None) -> str | None:
@@ -110,12 +200,18 @@ async def mw(request: web.Request, handler):
     if request.method == "OPTIONS":
         return web.Response(status=204, headers=CORS)
     if request.path.startswith("/api/"):
+        if request.method not in ("GET", "HEAD"):
+            return web.json_response({"ok": False, "error": "READ_ONLY"}, status=405, headers=CORS)
         given = request.headers.get("X-Api-Key") or ""
         a = request.headers.get("Authorization", "")
         if a.lower().startswith("bearer "):
             given = a[7:].strip()
-        if not given or not hmac.compare_digest(given, await api_key()):
-            return web.json_response({"ok": False, "error": "UNAUTHORIZED"}, status=401, headers=CORS)
+        # последний адрес добавил наш прокси — первый клиент мог подделать
+        ip = (request.headers.get("X-Forwarded-For") or request.remote or "?").split(",")[-1].strip()
+        code, err = await authorize(given, ip)
+        if code != 200:
+            hdr = {**CORS, **({"Retry-After": "60"} if code == 429 else {})}
+            return web.json_response({"ok": False, "error": err}, status=code, headers=hdr)
     resp = await handler(request)
     resp.headers.update(CORS)
     return resp
@@ -160,6 +256,7 @@ async def start() -> None:
     runner = web.AppRunner(app(), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", PORT).start()
-    await api_key()
+    await keys()
     asyncio.create_task(checker_loop())
+    asyncio.create_task(flush_loop())
     log.info("веб-сервер API расширения: :%s", PORT)

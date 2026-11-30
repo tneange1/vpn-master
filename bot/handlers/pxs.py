@@ -3,6 +3,8 @@ import asyncio
 import json
 import secrets
 import string
+import time
+from datetime import datetime
 
 import httpx
 from aiogram import Bot, F, Router
@@ -264,27 +266,36 @@ async def _web_base() -> str | None:
     return f"https://{d}" if d else None
 
 
-def ext_doc(base: str, key: str) -> str:
+def _ago(ts) -> str:
+    if not ts:
+        return "ни разу"
+    d = int(time.time() - ts)
+    return "только что" if d < 60 else f"{d // 60} мин назад" if d < 3600 else f"{d // 3600} ч назад" if d < 86400 \
+        else f"{d // 86400} дн назад"
+
+
+def ext_doc(base: str) -> str:
     return (f"<b>Базовый адрес:</b> <code>{h(base)}</code>\n"
-            f"<b>Ключ:</b> <tg-spoiler><code>{h(key)}</code></tg-spoiler>\n"
             "<b>Заголовок:</b> <code>Authorization: Bearer &lt;ключ&gt;</code> (или <code>X-Api-Key</code>)\n\n"
             f"<code>GET {h(base)}/api/v1/proxies</code> — список (<code>?online=1</code>, <code>?country=DE</code>)\n"
             f"<code>GET {h(base)}/api/v1/proxies/&lt;id&gt;</code> — один прокси\n"
             f"<code>GET {h(base)}/api/v1/proxy.pac</code> — PAC со всеми живыми прокси\n"
             f"<code>GET {h(base)}/health</code> — без ключа\n\n"
-            "Элемент: <code>id, name, country, scheme (\"https\"), host, port, username, password, online, "
-            "latency_ms, checked_at</code>. Статус обновляется раз в 5 минут.")
+            "Ключи — только чтение, у каждого лимит запросов в минуту (429 + Retry-After), отзыв — 401 REVOKED.")
 
 
 @router.callback_query(F.data == "bw")
 async def bw_menu(c: CallbackQuery):
-    base, key = await _web_base(), await webapi.api_key()
+    base = await _web_base()
     sid = int(await db.setting("web_srv") or 0)
     s = await db.get(db.Server, sid) if sid else None
     mode = await db.setting("web_mode") or ""
+    ks = await webapi.keys()
+    active = sum(1 for k in ks if not k.get("revoked"))
     if base:
         text = (f"🌐 <b>Веб-сервер бота</b> · API для расширения\n"
-                f"Сервер бота: {h(s.name) if s else '—'} · прокси: {h(mode or '—')}\n\n" + ext_doc(base, key))
+                f"Сервер бота: {h(s.name) if s else '—'} · прокси: {h(mode or '—')}\n"
+                f"Ключей: {active} активных из {len(ks)}\n\n" + ext_doc(base))
     else:
         text = ("🌐 <b>Веб-сервер бота</b> · API для расширения\n\n"
                 "Бот уже слушает порт 8088 у себя (на сервере — только <code>127.0.0.1:8088</code>). "
@@ -292,8 +303,100 @@ async def bw_menu(c: CallbackQuery):
                 "и домен (A-запись на него). Если там уже есть Caddy/Nginx от бота — добавлю сайт в него; "
                 "если 80/443 свободны — поставлю Caddy; если там чужой прокси — ничего не трогаю и дам готовый кусок конфига.")
     await show(c, text, kb([("⚙️ Настроить", "bw:set", "success" if not base else None), ("🔌 Проверить", "bw:chk")],
-                           [("♻️ Новый ключ", "bw:key"), ("🧦 Прокси-серверы", "px:list")],
+                           [("🔑 Ключи API", "bw:keys"), ("🧦 Прокси-серверы", "px:list")],
                            [("⬅️ Бот", "bot")]))
+
+
+# ---- ключи API
+@router.callback_query(F.data == "bw:keys")
+async def bw_keys(c: CallbackQuery):
+    ks = await webapi.keys()
+    rows = [(("🚫 " if k.get("revoked") else "🔑 ") + k["name"],
+             f"{k['prefix']}… · {k.get('rpm')}/мин · {k.get('uses', 0)} запр. · {_ago(k.get('last_used'))}") for k in ks]
+    btns = [[(("🚫 " if k.get("revoked") else "🔑 ") + k["name"][:30], f"bw:k:{k['id']}")] for k in ks]
+    btns.append([("➕ Новый ключ", "bw:kn", "success")])
+    btns.append([("⬅️ Веб-сервер", "bw")])
+    await show(c, "", kb(*btns), card=Card("🔑 Ключи API расширения", rows or [("Ключей", "нет")],
+                                           note="Только чтение: ключ может лишь получить список прокси. "
+                                                "В базе хранится хеш — сам ключ виден один раз при создании."))
+
+
+async def _key(kid: str) -> dict | None:
+    return next((k for k in await webapi.keys() if k["id"] == kid), None)
+
+
+@router.callback_query(F.data.startswith("bw:k:"))
+async def bw_key(c: CallbackQuery):
+    k = await _key(c.data.split(":")[2])
+    if not k:
+        return await c.answer("Ключа нет", show_alert=True)
+    i = k["id"]
+    card = Card(f"🔑 {k['name']}", [
+        ("Начало ключа", k["prefix"] + "…", "code"), ("Права", "только чтение"),
+        ("Лимит", f"{k.get('rpm')} запросов в минуту"),
+        ("Статус", "🚫 отозван" if k.get("revoked") else "✅ активен"),
+        ("Запросов", str(k.get("uses", 0))), ("Последний", _ago(k.get("last_used"))),
+        ("С адреса", k.get("last_ip") or "—"),
+        ("Создан", datetime.fromtimestamp(k["created"]).strftime("%d.%m.%Y") if k.get("created") else "—"),
+    ])
+    await show(c, "", kb([("✅ Вернуть", f"bw:ku:{i}", "success")] if k.get("revoked") else [("🚫 Отозвать", f"bw:kr:{i}", "danger")],
+                         [("⏱ Лимит", f"bw:kl:{i}"), ("✏️ Название", f"bw:ke:{i}")],
+                         [("🗑 Удалить", f"bw:kd:{i}", "danger")],
+                         [("⬅️ Ключи", "bw:keys")]), card=card)
+
+
+@router.callback_query(F.data.startswith(("bw:kr:", "bw:ku:")))
+async def bw_key_revoke(c: CallbackQuery):
+    kid = c.data.split(":")[2]
+    await webapi.update_key(kid, revoked=c.data.startswith("bw:kr:"))
+    await c.answer("Отозван — с этим ключом больше не пустит" if c.data.startswith("bw:kr:") else "Ключ снова работает")
+    await bw_key(c.model_copy(update={"data": f"bw:k:{kid}"}))
+
+
+@router.callback_query(F.data.startswith("bw:kd:"))
+async def bw_key_del(c: CallbackQuery):
+    kid = c.data.split(":")[2]
+    await show(c, "🗑 Удалить ключ насовсем? Расширения с ним перестанут получать прокси.",
+               kb([("🗑 Удалить", f"bw:kd!:{kid}", "danger"), ("✖️ Нет", f"bw:k:{kid}")]))
+
+
+@router.callback_query(F.data.startswith("bw:kd!:"))
+async def bw_key_del_go(c: CallbackQuery):
+    await webapi.delete_key(c.data.split(":")[2])
+    await bw_keys(c)
+
+
+@router.callback_query(F.data == "bw:kn")
+async def bw_key_new(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "bw_kn")
+
+
+@form("bw_kn", "➕ Ключ API (только чтение)", [
+    Field("name", "Название (для себя), например <code>Chrome v1.2</code>:"),
+    Field("rpm", "Лимит запросов в минуту с этим ключом (расширению обычно хватает 30–60):", "int",
+          optional=True, default=webapi.DEFAULT_RPM),
+])
+async def bw_key_new_done(event, values, ctx):
+    k = await webapi.create_key(values["name"], max(1, min(int(values.get("rpm") or 60), 6000)))
+    await say(event, "✅ Ключ создан. <b>Скопируй сейчас</b> — бот хранит только его хеш и больше не покажет:\n"
+                     f"<tg-spoiler><code>{h(k)}</code></tg-spoiler>", kb([("⬅️ Ключи", "bw:keys")]))
+
+
+@router.callback_query(F.data.startswith(("bw:kl:", "bw:ke:")))
+async def bw_key_edit(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "bw_kl" if c.data.startswith("bw:kl:") else "bw_ke", ctx={"id": c.data.split(":")[2]})
+
+
+@form("bw_kl", "⏱ Лимит ключа", [Field("rpm", "Запросов в минуту:", "int")])
+async def bw_kl_done(event, values, ctx):
+    await webapi.update_key(ctx["id"], rpm=max(1, min(int(values["rpm"]), 6000)))
+    await say(event, "✅ Лимит сохранён.", kb([("⬅️ К ключу", f"bw:k:{ctx['id']}")]))
+
+
+@form("bw_ke", "✏️ Название ключа", [Field("name", "Новое название:")])
+async def bw_ke_done(event, values, ctx):
+    await webapi.update_key(ctx["id"], name=values["name"][:60])
+    await say(event, "✅ Переименовал.", kb([("⬅️ К ключу", f"bw:k:{ctx['id']}")]))
 
 
 @router.callback_query(F.data == "bw:set")
@@ -344,17 +447,18 @@ async def bw_set_done(event, values, ctx):
     await asyncio.sleep(3)
     ok, info = await _probe(f"https://{domain}")
     await say(event, ("✅" if ok else "⚠️") + f" Веб-сервер: <code>https://{h(domain)}</code> — {h(info)}\n\n"
-              + ext_doc(f"https://{domain}", await webapi.api_key()), kb([("⬅️ Веб-сервер", "bw")]))
+              + ext_doc(f"https://{domain}"), kb([("🔑 Ключи API", "bw:keys"), ("⬅️ Веб-сервер", "bw")]))
 
 
 async def _probe(base: str) -> tuple[bool, str]:
+    """Снаружи: /health отвечает, а /api без ключа — 401 (значит, запросы доходят до бота и ключ обязателен)."""
     try:
         async with httpx.AsyncClient(timeout=15) as cl:
             r = await cl.get(base + "/health")
-            r2 = await cl.get(base + "/api/v1/proxies", headers={"Authorization": f"Bearer {await webapi.api_key()}"})
-        if r.status_code == 200 and r2.status_code == 200:
-            return True, f"отвечает, прокси в API: {r2.json().get('count')}"
-        return False, f"/health → {r.status_code}, /api/v1/proxies → {r2.status_code}"
+            r2 = await cl.get(base + "/api/v1/proxies")
+        if r.status_code == 200 and r.json().get("service") == "vpn-master" and r2.status_code == 401:
+            return True, "отвечает, без ключа API закрыт (401)"
+        return False, f"/health → {r.status_code}, /api/v1/proxies без ключа → {r2.status_code}"
     except Exception as e:  # noqa: BLE001
         return False, f"не отвечает ({type(e).__name__}: {e})"[:200]
 
@@ -367,15 +471,3 @@ async def bw_check(c: CallbackQuery):
     await c.answer("Проверяю…")
     ok, info = await _probe(base)
     await say(c, ("✅ " if ok else "❌ ") + f"<code>{h(base)}</code>: {h(info)}", kb([("⬅️ Веб-сервер", "bw")]))
-
-
-@router.callback_query(F.data == "bw:key")
-async def bw_key(c: CallbackQuery):
-    await show(c, "♻️ Выпустить новый ключ API? Старый сразу перестанет работать — расширению нужен будет новый.",
-               kb([("♻️ Да, новый ключ", "bw:key!", "danger"), ("✖️ Нет", "bw")]))
-
-
-@router.callback_query(F.data == "bw:key!")
-async def bw_key_go(c: CallbackQuery):
-    k = await webapi.rotate_key()
-    await say(c, f"✅ Новый ключ: <tg-spoiler><code>{h(k)}</code></tg-spoiler>", kb([("⬅️ Веб-сервер", "bw")]))

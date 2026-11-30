@@ -127,7 +127,7 @@ async def inst_rw_done(event, values, ctx):
             f"Пароль: <tg-spoiler><code>{h(admin_pass)}</code></tg-spoiler>\n"
             f"API-токен: {'<tg-spoiler><code>' + h(token) + '</code></tg-spoiler>' if token else '❌ не получен — задай вручную'}\n"
             f"Прокси: {kind.capitalize()}\n\n"
-            "Всё сохранено в БД (📇 Доступы → Панели).")
+            "Всё сохранено в БД (Управление → Панели → 🔑 Доступ к API).")
     await say(event, text, kb([("🖥 К панели", f"pn:v:{panel.id}")], [("🏠 Меню", "menu")]))
 
 
@@ -322,7 +322,7 @@ async def inst_bb_done(event, values, ctx):
     await say(event, f"{'✅' if res.ok and pres and pres.ok else '⚠️'} Bedolaga <b>{h(b.name)}</b>\n"
                      f"Вебхуки и API: https://{h(b.hooks_domain)}\n"
                      f"Сервер: {h(server.name)} ({'рядом с панелью, docker-compose.local' if local else 'отдельный'})\n"
-                     "Web API токен сохранён (📇 Доступы → Боты).",
+                     "Web API токен сохранён (Управление → Bedolaga → 👁 Токены).",
               kb([("🗂 Поставить кабинет", "inst:cab")], [("🏠 Меню", "menu")]))
 
 

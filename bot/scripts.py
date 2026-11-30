@@ -646,6 +646,18 @@ echo "Ключ добавлен в $HOME_DIR/.ssh/authorized_keys"
 """)
 
 
+def ssh_key_login(username: str, pubkey: str) -> str:
+    """Ключ в authorized_keys + PubkeyAuthentication yes (пароль не трогаем)."""
+    return ssh_add_key(username, pubkey) + SSHD_INCLUDE + """
+if ! sshd -T 2>/dev/null | grep -qi '^pubkeyauthentication yes'; then
+  echo 'PubkeyAuthentication yes' > /etc/ssh/sshd_config.d/01-vpn-master-pubkey.conf
+""" + SSHD_RELOAD + """
+fi
+echo "PubkeyAuthentication = $(sshd -T 2>/dev/null | grep -i '^pubkeyauthentication' | awk '{print $2}')"
+mark PUBKEY "$(sshd -T 2>/dev/null | grep -i '^pubkeyauthentication' | awk '{print $2}')"
+"""
+
+
 def ssh_remove_key(username: str, pubkey: str) -> str:
     # сравниваем по типу+телу ключа, комментарий не важен
     body = " ".join(pubkey.split()[:2])
@@ -959,3 +971,14 @@ MIGRATE_STOP = _script(f"cd {VM_DIR} && docker compose stop bot updater && docke
 
 def custom(cmd: str) -> str:
     return "#!/usr/bin/env bash\n" + cmd + "\n"
+
+
+# найти remnanode на сервере: контейнер, NODE_PORT
+NODE_DISCOVER = _script(r"""
+need_docker >/dev/null 2>&1 || true
+for c in $(docker ps --format '{{.Names}}|{{.Image}}' | grep -i 'remnawave/node' | cut -d'|' -f1); do
+  port=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | grep -E '^(NODE_PORT|APP_PORT)=' | head -1 | cut -d= -f2)
+  echo "Нода: $c порт ${port:-?}"
+  mark NODE "$c:${port:-2222}"
+done
+""")

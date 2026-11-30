@@ -1,5 +1,5 @@
 """📣 Telegram Ads: несколько профилей (у каждого свой API-токен), объявления, бюджеты, статистика,
-связанные аккаунты, аудитории, пиксель. API: https://ads.telegram.org/docs/api"""
+связанные аккаунты, аудитории. API: https://ads.telegram.org/docs/api"""
 import asyncio
 import functools
 import re
@@ -126,7 +126,7 @@ async def ads_profile(c: CallbackQuery):
         [("📋 Объявления", f"ads:l:{i}:0"), ("➕ Новое объявление", f"ads:c:{i}", "success")],
         [("📊 Статистика", f"ads:st:{i}:7"), ("💸 Транзакции", f"ads:tx:{i}")],
         [("👥 Аккаунты", f"ads:ac:{i}"), ("🎯 Аудитории", f"ads:au:{i}")],
-        [("📍 Пиксель", f"ads:px:{i}"), ("⚙️ Профиль", f"ads:set:{i}")],
+        [("⚙️ Профиль", f"ads:set:{i}")],
         [("⬅️ Профили", "ads")]), card=card)
 
 
@@ -895,69 +895,3 @@ async def ads_aud_act(c: CallbackQuery):
         await cl.delete_audience(int(aid))
         msg = "🗑 Аудитория удалена."
     await show(c, msg, kb([("⬅️ Аудитории", f"ads:au:{pid}")]))
-
-
-# ------------------------------------------------------------------ пиксель
-PIXEL_TYPES = ["page_view", "add_to_cart", "add_to_wishlist", "customize_product", "initiate_checkout",
-               "add_payment_info", "purchase", "contact", "lead", "schedule", "complete_registration",
-               "submit_application", "start_trial", "subscribe", "view_content", "search", "find_location",
-               "donate", "custom"]
-
-
-@router.callback_query(F.data.startswith("ads:px:"))
-@guard(_back_profile)
-async def ads_pixel(c: CallbackQuery):
-    pid = c.data.split(":")[2]
-    cl = client(await prof(pid))
-    px = await cl.pixel()
-    if not px:
-        return await show(c, "📍 <b>Пиксель</b>\nПикселя ещё нет — он нужен, чтобы считать конверсии на сайте.",
-                          kb([("➕ Создать пиксель", f"ads:pxn:{pid}", "success")], [("⬅️ К профилю", f"ads:p:{pid}")]))
-    ev = (await cl.pixel_events()).get("events") or []
-    lines = "\n".join(f"{'🟢' if e.get('status') == 'active' else '⚪️'} {h(e.get('title'))} · {e.get('type')} · "
-                      f"в {e.get('ads_count', 0)} объявл." for e in ev) or "событий нет"
-    snippet = (px.get("code_snippet") or "")[:2500]
-    btns = [[(f"🗑 {e.get('title')}"[:40], f"ads:pxd:{pid}:{e['event_id']}"[:64])]
-            for e in ev if not e.get("auto_created") and len(f"ads:pxd:{pid}:{e['event_id']}") <= 64]
-    btns.append([("➕ Событие", f"ads:pxe:{pid}", "success")])
-    btns.append([("⬅️ К профилю", f"ads:p:{pid}")])
-    await show(c, f"📍 <b>Пиксель</b> <code>{h(px.get('pixel_id'))}</code>\n"
-                  f"Код — перед <code>&lt;/head&gt;</code> на всех страницах сайта:\n<pre>{h(snippet)}</pre>\n"
-                  f"<b>События</b>\n{lines}", kb(*btns))
-
-
-@router.callback_query(F.data.startswith("ads:pxn:"))
-@guard(_back_profile)
-async def ads_pixel_new(c: CallbackQuery):
-    pid = c.data.split(":")[2]
-    await client(await prof(pid)).create_pixel()
-    await ads_pixel(c.model_copy(update={"data": f"ads:px:{pid}"}))
-
-
-@router.callback_query(F.data.startswith("ads:pxd:"))
-@guard(_back_profile)
-async def ads_pixel_del(c: CallbackQuery):
-    _, _, pid, eid = c.data.split(":", 3)
-    await client(await prof(pid)).delete_pixel_event(eid)
-    await c.answer("Удалено")
-    await ads_pixel(c.model_copy(update={"data": f"ads:px:{pid}"}))
-
-
-@router.callback_query(F.data.startswith("ads:pxe:"))
-async def ads_pixel_event(c: CallbackQuery, state: FSMContext):
-    await start_form(c, state, "ads_pxe", ctx={"pid": int(c.data.split(":")[2])})
-
-
-@form("ads_pxe", "➕ Событие пикселя", [
-    Field("title", "Название события:"),
-    Field("type", "Тип действия:", "choice", choices=[(t, t) for t in PIXEL_TYPES]),
-])
-async def ads_pxe_done(event, values, ctx):
-    p = await prof(ctx["pid"])
-    try:
-        e = await client(p).create_pixel_event(values["title"][:64], values["type"])
-    except (AdsError, httpx.HTTPError) as e:
-        return await say(event, f"❌ <code>{h(e)}</code>", kb([("⬅️ Пиксель", f"ads:px:{p.id}")]))
-    snip = e.get("code_snippet")
-    await say(event, f"✅ Событие «{h(e.get('title'))}» создано." + (f"\nКод:\n<pre>{h(snip[:2500])}</pre>" if snip else ""),
-              kb([("⬅️ Пиксель", f"ads:px:{p.id}")]))

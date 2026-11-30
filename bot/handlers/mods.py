@@ -47,7 +47,7 @@ async def mods_panel(c: CallbackQuery):
         [(f"💾 Backup-Restore {'✅' if br else '➕'}", f"br:v:{i}")],
     ]
     rows += [[(f"🌐 WARP · {n.name} {'✅' if n.warp else ''}", f"mod:n:{n.id}")] for n in nodes]
-    rows.append([("⬅️ Модификации", "mod"), ("🖥 Панель", f"pn:v:{i}")])
+    rows.append([("⬅️ К панели", f"pn:v:{i}")])
     await show(c, f"🧩 <b>Модификации · {h(p.name)}</b>", kb(*rows))
 
 

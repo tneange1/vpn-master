@@ -34,7 +34,9 @@ async def _bot(c: CallbackQuery):
 # ------------------------------------------------------------------ список / подхват
 @router.callback_query(F.data == "bd:list")
 async def bd_list(c: CallbackQuery):
-    rows = [[(f"🤖 {b.name} · {b.hooks_domain or '—'}", f"bd:v:{b.id}")] for b in await db.all_(db.Bedolaga)]
+    srv = {x.id: x for x in await db.all_(db.Server)}
+    rows = [[(f"🤖 {b.name} · " + (srv[b.server_id].name if b.server_id in srv else "⚠️ без сервера"), f"bd:v:{b.id}")]
+            for b in await db.all_(db.Bedolaga)]
     rows.append([("🔍 Найти на сервере", "bd:find"), ("📦 Установить", "inst:bb")])
     rows.append([("⬅️ Управление", "mng")])
     await show(c, "🤖 <b>Bedolaga Bot и Cabinet</b>\n\n«Найти на сервере» подхватит уже установленного бота и кабинет "
@@ -102,11 +104,13 @@ async def bd_view(c: CallbackQuery):
     ])
     text = card_html(card)
     rows = [[("📊 Статус", f"bd:st:{i}"), ("📜 Логи", f"bd:lg:{i}")],
-            [("🔄 Перезапуск", f"bd:rs:{i}"), ("⬆️ Обновить", f"upd:run:bedolaga:{i}")],
+            [("🖥 Привязать к серверу", f"bd:srv:{i}", "danger")] if not s else [("🖥 Сервер бота", f"bd:srv:{i}")],
+            [("🔄 Перезапуск", f"bd:rs:{i}"), ("⬆️ Обновления", f"upd:b:{i}")],
             [("⚙️ Настройки (.env)", f"bd:env:{i}"), ("🔑 Доступ к панели", f"bd:acc:{i}")],
             [("🗂 Кабинет", f"bd:cab:{i}")] if b.cabinet else [("➕ Поставить кабинет", "inst:cab")],
             [("🩹 Фикс reverse proxy", f"srv:fix:{b.server_id}"), ("🔗 Панель", f"bd:pn:{i}")],
-            [("🗑 Убрать из бота", f"bd:del:{i}"), ("⬅️ Боты", "bd:list")]]
+            [("👁 Токены", f"acc:b:{i}"), ("🗑 Убрать из бота", f"bd:del:{i}")],
+            [("⬅️ Боты", "bd:list")]]
     await show(c, text, kb(*rows), card=card)
 
 
@@ -252,3 +256,41 @@ async def bd_cabinet_action(c: CallbackQuery, bot: Bot):
     if kind != "logs":
         script += scripts.FIX_PROXY_NETS.split("\n", 1)[1]
     await run_task(bot, c.message.chat.id, s, f"Кабинет: {kind}", script)
+
+
+# ------------------------------------------------------------------ сервер бота и токены
+@router.callback_query(F.data.startswith("bd:srv:"))
+async def bd_srv(c: CallbackQuery, state: FSMContext):
+    await start_form(c, state, "bd_srv", ctx={"id": _id(c.data)})
+
+
+def _srv_fields():
+    from .servers import SERVER_FIELDS
+    return SERVER_FIELDS
+
+
+@form("bd_srv", "🖥 Сервер, где стоит Bedolaga", _srv_fields())
+async def bd_srv_done(event, values, ctx):
+    from .servers import ensure_server
+    b = await db.get(db.Bedolaga, ctx["id"])
+    try:
+        s = await ensure_server(event, values)
+    except RuntimeError as e:
+        return await say(event, f"❌ {h(e)}", kb([("⬅️ К боту", f"bd:v:{b.id}")]))
+    b.server_id = s.id
+    await db.save(b)
+    await say(event, f"✅ Бот <b>{h(b.name)}</b> привязан к серверу {h(s.name)}.",
+              kb([("🔍 Подхватить настройки с сервера", f"srv:find:{s.id}")], [("⬅️ К боту", f"bd:v:{b.id}")]))
+
+
+@router.callback_query(F.data.startswith("acc:b:"))
+async def bd_tokens(c: CallbackQuery, bot: Bot):
+    import asyncio
+    from .servers import _delete_later
+    b = await db.get(db.Bedolaga, _id(c.data))
+    await c.answer()
+    m = await c.message.answer(
+        f"🤖 <b>{h(b.name)}</b>\nТокен бота: <tg-spoiler><code>{h(crypto.dec(b.bot_token_enc) or '—')}</code></tg-spoiler>\n"
+        f"Web API: <tg-spoiler><code>{h(crypto.dec(b.web_api_token_enc) or '—')}</code></tg-spoiler>\n\n"
+        "<i>Удалю через 2 минуты.</i>")
+    asyncio.create_task(_delete_later(bot, m.chat.id, m.message_id, 120))

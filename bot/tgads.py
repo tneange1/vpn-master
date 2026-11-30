@@ -23,7 +23,7 @@ ERRORS = {
     "AD_TITLE_REQUIRED": "нужно название",
 }
 IDEMPOTENT = {"createAccount", "increaseAccountBudget", "decreaseAccountBudget", "createAd", "increaseAdBudget",
-              "decreaseAdBudget", "createAudience", "createPixel", "createPixelEvent"}
+              "decreaseAdBudget", "createAudience"}
 
 
 class AdsError(Exception):
@@ -136,7 +136,7 @@ class Ads:
     async def ad_transactions(self, ad_id: int, limit: int = 20):
         return await self.call("getAdTransactionsList", ad_id=int(ad_id), limit=limit)
 
-    # ---- аудитории, пиксель
+    # ---- аудитории
     async def audiences(self):
         return await self.call("getAudiencesList")
 
@@ -148,24 +148,6 @@ class Ads:
 
     async def delete_audience(self, audience_id: int):
         return await self.call("deleteAudience", audience_id=int(audience_id))
-
-    async def pixel(self):
-        try:
-            return await self.call("getPixel")
-        except AdsError:
-            return None
-
-    async def create_pixel(self):
-        return await self.call("createPixel")
-
-    async def pixel_events(self):
-        return await self.call("getPixelEventsList")
-
-    async def create_pixel_event(self, title: str, type_: str):
-        return await self.call("createPixelEvent", title=title, type=type_)
-
-    async def delete_pixel_event(self, event_id: str):
-        return await self.call("deletePixelEvent", event_id=event_id)
 
     # ---- справочники
     async def languages(self):

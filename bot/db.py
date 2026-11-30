@@ -121,6 +121,15 @@ class AdsProfile(Stamp, Base):
     account_id: Mapped[str | None] = mapped_column(String(64))  # выбранный связанный аккаунт (None — основной)
 
 
+class CfAccount(Stamp, Base):
+    """Cloudflare: API-токен (Bearer) или Global API Key + e-mail."""
+    __tablename__ = "cf_accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    token_enc: Mapped[str] = mapped_column(Text)
+    email: Mapped[str | None] = mapped_column(String(255))  # задан — значит Global API Key
+
+
 class Setting(Base):
     __tablename__ = "settings"
     key: Mapped[str] = mapped_column(String(64), primary_key=True)

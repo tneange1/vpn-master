@@ -40,7 +40,7 @@ async def upd_panel(c: CallbackQuery):
     rows += [[(f"🛰 Нода {n.name}", f"upd:run:node:{n.id}"), ("nginx self-steal", f"upd:run:selfsteal:{n.id}")] for n in nodes]
     if nodes:
         rows.append([("🛰 Все ноды панели по очереди", f"upd:allnodes:{p.id}")])
-    rows.append([("⬅️ Обновления", "upd")])
+    rows.append([("⬅️ К панели", f"pn:v:{p.id}")])
     await show(c, f"⬆️ <b>{h(p.name)}</b>" + ("" if s else "\n⚠️ у панели нет SSH-сервера"), kb(*rows))
 
 
@@ -52,7 +52,7 @@ async def upd_bot(c: CallbackQuery):
         rows.append([("🗂 Кабинет", f"upd:run:cabinet:{b.id}")])
         cab_srv = await db.setting(f"cabinet_srv:{b.id}") or b.server_id
         rows.append([("🩹 Кабинет отдаёт 502/белый экран — фикс reverse proxy", f"srv:fix:{cab_srv}")])
-    rows.append([("⬅️ Обновления", "upd")])
+    rows.append([("⬅️ К боту", f"bd:v:{b.id}")])
     await show(c, f"⬆️ <b>{h(b.name)}</b>", kb(*rows))
 
 

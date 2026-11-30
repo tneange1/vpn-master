@@ -1,5 +1,7 @@
 """🔑 SSH-ключи (главное меню): генерация, импорт из файла/текста (приватный или только публичный),
 и раздача ключей по конкретным серверам — панели, ноды, боты."""
+import asyncio
+
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery
@@ -95,7 +97,8 @@ async def key_view(c: CallbackQuery):
     dep = await _deployed(k.id)
     dep_names = [s.name for s in await db.all_(db.Server) if s.id in dep]
     i = k.id
-    rows = [[("📤 Где стоит ключ (раздать/снять)", f"key:dep:{i}")]]
+    rows = [[("🚀 На все серверы + вход по ключу", f"key:all:{i}", "success")],
+            [("📤 Где стоит ключ (раздать/снять)", f"key:dep:{i}")]]
     if k.private_enc:
         rows.append([("🤖 Бот входит этим ключом на…", f"key:login:{i}")])
         rows.append([("📄 Приватный", f"key:dl:{i}:priv"), ("📄 Публичный", f"key:dl:{i}:pub")])
@@ -146,7 +149,7 @@ async def _toggle(c: CallbackQuery, bot: Bot, k: db.SshKey, s: db.Server, want: 
         return True
     if not target and s.key_id == k.id and s.auth == "key":
         await say(c, f"⛔️ Бот входит на <b>{h(s.name)}</b> этим ключом — сначала смени способ входа "
-                     "(Доступы → сервер → 🔁 Способ входа).")
+                     "(Серверы → сервер → 🔁 Способ входа).")
         return False
     script = scripts.ssh_add_key(s.username, k.public) if target else scripts.ssh_remove_key(s.username, k.public)
     res = await run_task(bot, c.message.chat.id, s, f"{'Ставлю' if target else 'Снимаю'} ключ {k.name}", script)
@@ -176,6 +179,60 @@ async def key_all_nodes(c: CallbackQuery, bot: Bot):
             ok = await _toggle(c, bot, k, s, want=True)
             done.append(f"{'✅' if ok else '❌'} {h(n.name)}")
     await say(c, "Итог:\n" + ("\n".join(done) or "нод с серверами нет"), kb([("📤 К списку", f"key:dep:{k.id}")]))
+
+
+# ------------------------------------------------------------------ 🚀 на все серверы
+@router.callback_query(F.data.startswith("key:all:"))
+async def key_all(c: CallbackQuery):
+    k = await db.get(db.SshKey, c.data.split(":")[2])
+    servers = await db.all_(db.Server)
+    if not servers:
+        return await show(c, "Серверов пока нет — добавь их в «🖥 Серверы».", kb([("⬅️ К ключу", f"key:v:{k.id}")]))
+    rows = [[("📤 Поставить ключ и разрешить вход", f"key:allgo:{k.id}:0", "success")]]
+    if k.private_enc:
+        rows.append([("🤖 …и бот тоже входит этим ключом", f"key:allgo:{k.id}:1")])
+    rows.append([("⬅️ К ключу", f"key:v:{k.id}")])
+    await show(c, f"🚀 <b>{h(k.name)}</b> → все серверы ({len(servers)})\n\n"
+                  "На каждом сервере: публичный ключ в <code>authorized_keys</code> пользователя бота и "
+                  "<code>PubkeyAuthentication yes</code> в sshd (вход по паролю не трогаю).\n"
+                  + ("\nВторой вариант дополнительно переключит бота на вход этим ключом — с проверкой, "
+                     "если вход не пройдёт, останется прежний способ." if k.private_enc else
+                     "\nЭто только публичный ключ — входить им будешь ты (например, со своего ПК)."),
+               kb(*rows))
+
+
+@router.callback_query(F.data.startswith("key:allgo:"))
+async def key_all_go(c: CallbackQuery):
+    _, _, kid, login = c.data.split(":")
+    k = await db.get(db.SshKey, kid)
+    await c.answer("Раздаю…")
+    servers = await db.all_(db.Server)
+    await show(c, f"⏳ Ставлю ключ <b>{h(k.name)}</b> на {len(servers)} серверов…", None)
+
+    async def one(s: db.Server) -> str:
+        try:
+            code, out = await ssh.run(s, scripts.ssh_key_login(s.username, k.public), timeout=120)
+        except Exception as e:  # noqa: BLE001
+            return f"❌ {h(s.name)}: <code>{h(str(e)[:120])}</code>"
+        if code != 0:
+            return f"❌ {h(s.name)}: <code>{h(out.strip().splitlines()[-1][:120] if out.strip() else code)}</code>"
+        await mark_deploy(k.id, s.id, True)
+        line = f"✅ {h(s.name)}: ключ стоит, вход по ключу разрешён"
+        if login == "1" and k.private_enc and not (s.key_id == k.id and s.auth == "key"):
+            old = (s.key_id, s.auth)
+            s.key_id, s.auth = k.id, "key"
+            s = await db.save(s)
+            ok, info = await ssh.check(s, use_password=False)
+            if ok:
+                line += ", бот входит этим ключом"
+            else:
+                s.key_id, s.auth = old
+                await db.save(s)
+                line += f", но бот войти не смог (<code>{h(str(info)[:80])}</code>) — оставил прежний вход"
+        return line
+    lines = await asyncio.gather(*(one(s) for s in servers))
+    await show(c, f"🚀 <b>{h(k.name)}</b> — итог\n\n" + "\n".join(lines),
+               kb([("⬅️ К ключу", f"key:v:{k.id}")]))
 
 
 @router.callback_query(F.data.startswith("key:login:"))

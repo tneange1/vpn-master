@@ -12,7 +12,7 @@ from ..forms import Field, form, start_form
 from ..rw_api import RwError, for_panel, has_api
 from ..runner import run_task
 from ..ui import Card, card_html, chat_id, h, kb, say, show
-from .servers import SERVER_FIELDS, ensure_server
+from .servers import SERVER_FIELDS, ensure_server, server_label
 
 router = Router(name="panels")
 
@@ -21,18 +21,19 @@ router = Router(name="panels")
 async def manage_menu(c: CallbackQuery):
     await show(c, "🛠 <b>Управление</b>",
                kb([("🖥 Панели", "pn:list"), ("🤖 Bedolaga", "bd:list")],
-                  [("🧩 Модификации", "mod"), ("🛡 Безопасность", "sec")],
-                  [("⬆️ Обновления", "upd")],
                   [("⬅️ Назад", "menu")]))
 
 
 @router.callback_query(F.data == "pn:list")
 async def panel_list(c: CallbackQuery):
     panels = await db.all_(db.Panel)
-    rows = [[(f"🖥 {p.name} · {p.domain}", f"pn:v:{p.id}")] for p in panels]
+    srv = {s.id: s for s in await db.all_(db.Server)}
+    rows = [[(f"🖥 {p.name} · " + (srv[p.server_id].name if p.server_id in srv else "⚠️ без сервера"), f"pn:v:{p.id}")]
+            for p in panels]
     rows.append([("➕ Установить", "inst:rw"), ("🔗 Подключить", "inst:rwx")])
     rows.append([("⬅️ Назад", "mng")])
-    await show(c, f"🖥 <b>Панели</b> ({len(panels)})", kb(*rows))
+    await show(c, f"🖥 <b>Панели</b> ({len(panels)})\nЧтобы управлять панелью (прокси, модификации, ноды, обновления), "
+                  "привяжи её к серверу из «🖥 Серверы», где она установлена.", kb(*rows))
 
 
 def _api_label(p: db.Panel) -> str:
@@ -64,6 +65,7 @@ async def panel_view(c: CallbackQuery):
     ])
     text = card_html(card)
     await show(c, text, card=card, markup=kb(
+        [("🖥 Привязать к серверу", f"pn:srv:{i}", "danger")] if not server else [],
         [("🛰 Ноды", f"pn:nodes:{i}"), ("🌐 Хосты", f"hs:list:{i}:0")],
         [("🧬 Профили", f"pn:prof:{i}"), ("👥 Сквады", f"pn:sq:{i}")],
         [("🔗 Link Extractor", f"lx:v:{i}"), ("🧩 Модификации", f"mod:p:{i}")],
@@ -86,6 +88,7 @@ async def pn_api(c: CallbackQuery):
                   "и может выпустить API-токен (он нужен Bedolaga и странице подписки).",
                kb([("🔑 API-токен", f"pn:tok:{i}"), ("👤 Логин и пароль", f"pn:cred:{i}")],
                   [("🔌 Проверить", f"pn:test:{i}"), ("✨ Выпустить API-токен", f"pn:mktok:{i}")],
+                  [("👁 Показать логины и токены", f"acc:p:{i}")],
                   [("⬅️ К панели", f"pn:v:{i}")]))
 
 
@@ -299,7 +302,8 @@ async def node_list(c: CallbackQuery):
         rows.append([(f"{icon} {n.name} · {(n.domain or '').split(',')[0]}", f"nd:v:{n.id}")])
     known = {n.rw_uuid for n in nodes}
     extra = [s for u, s in status.items() if u not in known]
-    rows.append([("➕ Добавить ноду", f"pn:addnode:{p.id}"), ("🗑 Удалить ноду", f"nd:pick:{p.id}")])
+    rows.append([("➕ Установить ноду", f"pn:addnode:{p.id}"), ("🔗 Подключить с сервера", f"nd:lnk:{p.id}")])
+    rows.append([("🗑 Удалить ноду", f"nd:pick:{p.id}")])
     if extra:
         rows.append([("📥 Взять ноды из панели в бота", f"nd:adopt:{p.id}")])
     rows.append([("⬅️ К панели", f"pn:v:{p.id}")])
@@ -329,6 +333,79 @@ async def node_adopt(c: CallbackQuery):
         added.append(n.get("name", "?") + ("" if srv else " (без SSH)"))
     await say(c, "📥 Добавлены: " + (h(", ".join(added)) or "—") +
               "\n\nУ нод «без SSH» привяжи сервер в карточке ноды.", kb([("🛰 Ноды", f"pn:nodes:{p.id}")]))
+
+
+# ------------------------------------------------------------------ 🔗 подключить существующую ноду с сервера
+@router.callback_query(F.data.startswith("nd:lnk:"))
+async def node_link(c: CallbackQuery):
+    p = await db.get(db.Panel, c.data.split(":")[2])
+    used = {n.server_id for n in await db.all_(db.Node, db.Node.panel_id == p.id)} | {p.server_id}
+    servers = [s for s in await db.all_(db.Server) if s.id not in used]
+    rows = [[(await server_label(s), f"nd:lnk2:{p.id}:{s.id}")] for s in servers] or [[("Свободных серверов нет", "noop")]]
+    rows.append([("⬅️ Ноды", f"pn:nodes:{p.id}")])
+    await show(c, f"🔗 <b>Подключить ноду к {h(p.name)}</b>\n\nВыбери сервер из «🖥 Серверы», где уже стоит remnanode. "
+                  "Если в панели есть нода с таким адресом — привяжу её; если нет — найду контейнер и порт на сервере "
+                  "и создам ноду в панели.", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("nd:lnk2:"))
+async def node_link_server(c: CallbackQuery):
+    _, _, pid, sid = c.data.split(":")
+    p, s = await db.get(db.Panel, pid), await db.get(db.Server, sid)
+    status, err = await _api_nodes(p)
+    if err:
+        return await say(c, f"❌ API панели: <code>{h(err[:200])}</code>", kb([("⬅️ Ноды", f"pn:nodes:{p.id}")]))
+    ip = await _resolve(s.host)
+    for u, n in status.items():
+        addr = n.get("address") or ""
+        if addr == s.host or (ip and (await _resolve(addr)) == ip):
+            node = (await db.all_(db.Node, db.Node.panel_id == p.id, db.Node.rw_uuid == u) or [None])[0]
+            if node:
+                node.server_id = s.id
+            else:
+                node = db.Node(panel_id=p.id, server_id=s.id, name=n.get("name", s.name), rw_uuid=u,
+                               profile_uuid=(n.get("configProfile") or {}).get("activeConfigProfileUuid"),
+                               domain=addr if addr != s.host else None)
+            node = await db.save(node)
+            return await say(c, f"✅ Нода <b>{h(n.get('name'))}</b> ({h(addr)}) из панели привязана к серверу {h(s.name)}.",
+                             kb([("🛰 К ноде", f"nd:v:{node.id}"), ("⬅️ Ноды", f"pn:nodes:{p.id}")]))
+    await c.answer("В панели такой ноды нет — ищу на сервере…")
+    res = await run_task(c.bot, c.message.chat.id, s, f"Поиск remnanode на {s.name}", scripts.NODE_DISCOVER, timeout=120)
+    found = res.marks.get("NODE") if res.ok else None
+    if not found:
+        return await say(c, "На сервере не нашёл контейнер <code>remnawave/node</code>. Поставь ноду через «➕ Установить ноду».",
+                         kb([("➕ Установить ноду", f"pn:addnode:{p.id}"), ("⬅️ Ноды", f"pn:nodes:{p.id}")]))
+    ct, port = found.split(":")
+    try:
+        async with for_panel(p) as rw:
+            profiles = await rw.profiles()
+    except RwError as e:
+        return await say(c, f"❌ API панели: <code>{h(e)}</code>")
+    rows = [[(f"🧬 {pr['name']} ({len(pr.get('inbounds') or [])} inb.)", f"nd:lnk3:{p.id}:{s.id}:{port}:{k}")]
+            for k, pr in enumerate(profiles[:20])]
+    rows.append([("⬅️ Ноды", f"pn:nodes:{p.id}")])
+    await say(c, f"🛰 На {h(s.name)} найдена нода <code>{h(ct)}</code>, порт <b>{h(port)}</b>.\n"
+                 "С каким профилем создать её в панели? (все инбаунды профиля)", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("nd:lnk3:"))
+async def node_link_create(c: CallbackQuery):
+    _, _, pid, sid, port, k = c.data.split(":")
+    p, s = await db.get(db.Panel, pid), await db.get(db.Server, sid)
+    await c.answer()
+    try:
+        async with for_panel(p) as rw:
+            prof = (await rw.profiles())[int(k)]
+            prof = await rw.profile(prof["uuid"])
+            inb = [i["uuid"] for i in prof.get("inbounds") or []]
+            node = await rw.create_node(s.name, s.host, int(port), prof["uuid"], inb)
+    except (RwError, IndexError) as e:
+        return await say(c, f"❌ Не создал ноду: <code>{h(e)}</code>", kb([("⬅️ Ноды", f"pn:nodes:{p.id}")]))
+    n = await db.save(db.Node(panel_id=p.id, server_id=s.id, name=s.name, rw_uuid=node.get("uuid"),
+                              profile_uuid=prof["uuid"]))
+    await say(c, f"✅ Нода <b>{h(s.name)}</b> создана в панели ({h(s.host)}:{port}, профиль {h(prof.get('name'))}).\n"
+                 "Если она не подключится — проверь, что SECRET_KEY ноды выдан этой панелью (иначе переустанови ноду).",
+              kb([("🛰 К ноде", f"nd:v:{n.id}"), ("⬅️ Ноды", f"pn:nodes:{p.id}")]))
 
 
 @router.callback_query(F.data.startswith("nd:pick:"))

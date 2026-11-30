@@ -1,4 +1,4 @@
-"""Раздел 3: «Доступы» — серверы, SSH-ключи, пароли, токены панелей и ботов."""
+"""«🖥 Серверы» — управление VPS: состояние, терминал, пароли, способ входа, безопасность, обслуживание."""
 import asyncio
 
 from aiogram import Bot, F, Router
@@ -213,7 +213,6 @@ async def srv_view(c: CallbackQuery):
         [("💻 Терминал", f"srv:term:{i}"), ("⌨️ Команда", f"srv:cmd:{i}")],
         [("👁 Показать пароль", f"srv:pw:{i}"), ("✏️ Сменить пароль", f"srv:setpw:{i}")],
         [("🔁 Способ входа", f"srv:auth:{i}"), ("🛡 Безопасность", f"sec:s:{i}")],
-        [("🩹 Фикс reverse proxy", f"srv:fix:{i}"), ("🤖 Bedolaga", f"srv:bd:{i}")],
         [("🧹 Обслуживание", f"srv:mnt:{i}"), ("🔄 Перезагрузить", f"srv:rb:{i}")],
         [("♻️ Сбросить host key", f"srv:hk:{i}"), ("🗑 Удалить из бота", f"srv:del:{i}")],
         [("⬅️ Серверы", "srv:list")]))
@@ -232,7 +231,6 @@ async def srv_maint(c: CallbackQuery):
     await show(c, "🧹 <b>Обслуживание</b>",
                kb([("⬆️ Обновить пакеты (apt upgrade)", f"srv:apt:{i}")],
                   [("🐳 Почистить Docker (старше 7 дней)", f"srv:prune:{i}")],
-                  [("🩹 Фикс reverse proxy (в т.ч. 502)", f"srv:fix:{i}")],
                   [("⬅️ К серверу", f"srv:v:{i}")]))
 
 
@@ -420,7 +418,7 @@ async def srv_cmd(c: CallbackQuery, state: FSMContext):
 async def acc_panels(c: CallbackQuery):
     panels = await db.all_(db.Panel)
     rows = [[(f"🖥 {p.name}", f"acc:p:{p.id}")] for p in panels] or [[("Панелей нет", "noop")]]
-    rows.append([("⬅️ Назад", "acc")])
+    rows.append([("⬅️ Назад", "menu")])
     await show(c, "📇 <b>Доступы панелей</b>", kb(*rows))
 
 

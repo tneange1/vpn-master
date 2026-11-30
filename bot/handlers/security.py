@@ -44,7 +44,7 @@ async def sec_server(c: CallbackQuery):
                kb([("🧱 Firewall (UFW)", f"ufw:m:{i}"), ("🔐 SSH", f"ssh:m:{i}")],
                   [("🚀 BBR: включить", f"bbr:{i}:1"), ("выключить", f"bbr:{i}:0"), ("статус", f"bbr:{i}:s")],
                   [("📊 Статус всего", f"sec:st:{i}")],
-                  [("⬅️ Безопасность", "sec"), ("🖥 Сервер", f"srv:v:{i}")]))
+                  [("⬅️ К серверу", f"srv:v:{i}")]))
 
 
 @router.callback_query(F.data.startswith("bbr:"))
@@ -314,7 +314,7 @@ async def _sec_screen(event, p: db.Panel):
         rows.append([("📡 Режим API", f"sec:papi:{i}"), ("👤 Логин/пароль", f"sec:pcred:{i}")])
         rows.append([("♻️ Новый API-ключ", f"sec:prot:{i}"), ("⛔️ Выключить", f"sec:poff:{i}", "danger")])
     rows.append([(f"🔀 Перейти на {'Nginx' if kind == 'caddy' else 'Caddy'}", f"pn:sw:{i}")])
-    rows.append([("⬅️ Назад", "sec"), ("🖥 Панель", f"pn:v:{i}")])
+    rows.append([("⬅️ К панели", f"pn:v:{i}")])
     await show(event, text, kb(*rows))
 
 

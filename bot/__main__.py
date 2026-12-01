@@ -70,6 +70,8 @@ async def main() -> None:
         await asyncio.Event().wait()
     runtime.dp = dp
     asyncio.create_task(common.autobackup_loop(bot))
+    from . import adsauto
+    asyncio.create_task(adsauto.loop(bot))
     try:
         from . import webapi
         await webapi.start()

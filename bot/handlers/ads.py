@@ -126,7 +126,7 @@ async def ads_profile(c: CallbackQuery):
         [("📋 Объявления", f"ads:l:{i}:0"), ("➕ Новое объявление", f"ads:c:{i}", "success")],
         [("📊 Статистика", f"ads:st:{i}:7"), ("💸 Транзакции", f"ads:tx:{i}")],
         [("👥 Аккаунты", f"ads:ac:{i}"), ("🎯 Аудитории", f"ads:au:{i}")],
-        [("⚙️ Профиль", f"ads:set:{i}")],
+        [("🤖 Автоматизация", f"ads:axl:{i}"), ("⚙️ Профиль", f"ads:set:{i}")],
         [("⬅️ Профили", "ads")]), card=card)
 
 
@@ -265,7 +265,7 @@ async def _ad_screen(event, p: db.AdsProfile, aid: int, note: str | None = None)
         ("Таргет", _target_text(a.get("target"))),
         ("Ссылка", a.get("promote_url")),
         ("—",),
-        ("CPM", money(a.get("cpm"), cur)),
+        ("CPM", money(a.get("cpm"), cur) + await _auto_badge(p.id, aid)),
         ("💰 Остаток бюджета", money(a.get("remaining_budget"), cur)),
         ("💸 Потрачено", money(a.get("spent_budget"), cur)),
         ("📅 За день", daily),
@@ -293,6 +293,7 @@ async def _ad_screen(event, p: db.AdsProfile, aid: int, note: str | None = None)
         btns.append([("📨 Отправить на модерацию", f"ads:sb:{i}:{aid}", "primary")])
     btns += [[("💰 Пополнить", f"ads:bu:{i}:{aid}:u", "success"), ("➖ Снять", f"ads:bu:{i}:{aid}:d")],
              [("✏️ Изменить", f"ads:e:{i}:{aid}"), ("📊 Статистика", f"ads:as:{i}:{aid}:7")],
+             [("🤖 Автоматизация CPM", f"ads:ax:{i}:{aid}", "primary")],
              [("📄 Копировать", f"ads:cp:{i}:{aid}"), ("🧾 Списания", f"ads:at:{i}:{aid}")],
              [("🔄 Обновить", f"ads:a:{i}:{aid}"), ("🗑 Удалить", f"ads:del:{i}:{aid}", "danger")],
              [("⬅️ К объявлениям", f"ads:l:{i}:0")]]
@@ -895,3 +896,160 @@ async def ads_aud_act(c: CallbackQuery):
         await cl.delete_audience(int(aid))
         msg = "🗑 Аудитория удалена."
     await show(c, msg, kb([("⬅️ Аудитории", f"ads:au:{pid}")]))
+
+
+# ------------------------------------------------------------------ 🤖 автоматизация CPM
+async def _rule(pid: int, aid: int) -> db.AdsAuto | None:
+    r = await db.all_(db.AdsAuto, db.AdsAuto.profile_id == int(pid), db.AdsAuto.ad_id == int(aid))
+    return r[0] if r else None
+
+
+async def _auto_badge(pid: int, aid: int) -> str:
+    r = await _rule(pid, aid)
+    return " · 🤖 авто" if r and r.enabled else ""
+
+
+def _rule_rows(r: db.AdsAuto, cur: str | None) -> list:
+    unit = "%" if r.pct else (cur or "")
+    return [
+        ("Проверка", f"каждые {r.interval_min} мин"),
+        ("Поднять CPM", f"если показов за интервал ≤ {r.low_views}: +{r.step_up:g} {unit}"),
+        ("Снизить CPM", f"если показов ≥ {r.high_views}: −{r.step_down:g} {unit}" if r.high_views else "не снижать"),
+        ("Границы CPM", f"{money(r.min_cpm, cur)} … " + (money(r.max_cpm, cur) if r.max_cpm else "без потолка")),
+        ("Уведомления", {"all": "о каждом изменении", "limits": "только упор в границы", "off": "выкл"}.get(r.notify, r.notify)),
+    ]
+
+
+@router.callback_query(F.data.startswith("ads:ax:"))
+@guard(_back_profile)
+async def ads_auto(c: CallbackQuery):
+    _, _, pid, aid = c.data.split(":")
+    await _auto_screen(c, await prof(pid), int(aid))
+
+
+async def _auto_screen(event, p: db.AdsProfile, aid: int, note: str | None = None):
+    from .. import adsauto
+    a = await client(p).ad(aid, target=False)
+    cur = a.get("currency")
+    r = await _rule(p.id, aid)
+    rows = [("Объявление", a.get("title")), ("Сейчас CPM", money(a.get("cpm"), cur)),
+            ("Статус", STATUS.get(a.get("status"), a.get("status"))), ("—",)]
+    if r:
+        rows.append(("Автоматизация", "🟢 работает" if r.enabled else "⏸ выключена"))
+        rows += _rule_rows(r, cur)
+        rows.append(("Последняя проверка", _d(r.last_check) if r.last_check else "ещё не было"))
+        if r.state:
+            rows.append(("Итог", r.state))
+        ev = [e for e in adsauto.hist(r) if e.get("new") is not None][-8:]
+        if ev:
+            rows.append(("Изменения CPM",))
+            rows += [(datetime.fromtimestamp(e["t"], timezone.utc).strftime("%d.%m %H:%M"),
+                      f"{money(e['cpm'], cur)} → {money(e['new'], cur)} · {e['views']} показов") for e in reversed(ev)]
+    else:
+        rows.append(("Автоматизация", "не настроена"))
+    card = Card(f"🤖 Авто-CPM #{aid}", rows, note=note or (
+        "Бот сам двигает CPM по показам: мало показов за интервал — поднимает, много — снижает, "
+        "в заданных границах. На паузе, модерации, без бюджета или при выбранном дневном лимите — не трогает."))
+    i = p.id
+    btns = []
+    if r:
+        btns.append([("⏸ Выключить", f"ads:axo:{i}:{aid}:0")] if r.enabled
+                    else [("▶️ Включить", f"ads:axo:{i}:{aid}:1", "success")])
+        btns.append([("⚙️ Изменить правила", f"ads:axs:{i}:{aid}"), ("🔁 Проверить сейчас", f"ads:axr:{i}:{aid}")])
+        btns.append([("🗑 Удалить автоматизацию", f"ads:axd:{i}:{aid}", "danger")])
+    else:
+        btns.append([("⚙️ Настроить", f"ads:axs:{i}:{aid}", "success")])
+    btns.append([("⬅️ К объявлению", f"ads:a:{i}:{aid}")])
+    await show(event, "", kb(*btns), card=card)
+
+
+@router.callback_query(F.data.startswith("ads:axs:"))
+async def ads_auto_setup(c: CallbackQuery, state: FSMContext):
+    _, _, pid, aid = c.data.split(":")
+    await start_form(c, state, "ads_auto", ctx={"pid": int(pid), "aid": int(aid)})
+
+
+@form("ads_auto", "🤖 Авто-CPM", [
+    Field("interval", "Как часто проверять показы?", "choice",
+          choices=[("5 мин", 5), ("10 мин", 10), ("15 мин", 15), ("30 мин", 30), ("1 час", 60), ("2 часа", 120),
+                   ("6 часов", 360)]),
+    Field("low", "<b>Поднимать CPM</b>, если за этот интервал показов не больше N. Например <code>0</code> — "
+                 "поднимать, только когда показов нет совсем:", "int", optional=True, default=0),
+    Field("high", "<b>Снижать CPM</b>, если показов за интервал не меньше N (показы идут быстро). "
+                  "<code>0</code> — никогда не снижать:", "int", optional=True, default=0),
+    Field("mode", "Шаг изменения CPM:", "choice", choices=[("В валюте аккаунта (0.10, 0.50…)", "abs"),
+                                                            ("В процентах от текущего CPM", "pct")]),
+    Field("up", "На сколько <b>поднимать</b> за раз (например <code>0.10</code>, <code>0.75</code> или <code>10</code> для %):", "num"),
+    Field("down", "На сколько <b>снижать</b> за раз:", "num", optional=True, default=0.1,
+          when=lambda v: int(v.get("high") or 0) > 0),
+    Field("min", "Минимальный CPM — ниже не опускать (0 — без нижней границы):", "num", optional=True, default=0),
+    Field("max", "Максимальный CPM — выше не поднимать (<b>обязательно</b> поставь потолок, чтобы не слить бюджет):", "num"),
+    Field("notify", "Уведомления:", "choice", choices=[("О каждом изменении CPM", "all"),
+                                                       ("Только когда упёрся в границу", "limits"), ("Не присылать", "off")]),
+])
+async def ads_auto_done(event, values, ctx):
+    p = await prof(ctx["pid"])
+    low, high = int(values.get("low") or 0), int(values.get("high") or 0)
+    mn, mx = float(values.get("min") or 0), float(values["max"])
+    back = kb([("🔁 Заново", f"ads:axs:{p.id}:{ctx['aid']}"), ("⬅️ Назад", f"ads:ax:{p.id}:{ctx['aid']}")])
+    if mx <= 0 or mx < mn:
+        return await say(event, "❌ Максимальный CPM должен быть больше нуля и не меньше минимального.", back)
+    if high and high <= low:
+        return await say(event, f"❌ Порог снижения ({high}) должен быть больше порога подъёма ({low}).", back)
+    if values["up"] <= 0:
+        return await say(event, "❌ Шаг подъёма должен быть больше нуля.", back)
+    r = await _rule(p.id, ctx["aid"]) or db.AdsAuto(profile_id=p.id, ad_id=ctx["aid"])
+    r.enabled, r.interval_min, r.low_views, r.high_views = True, int(values["interval"]), low, high
+    r.pct, r.step_up, r.step_down = values["mode"] == "pct", float(values["up"]), float(values.get("down") or 0.1)
+    r.min_cpm, r.max_cpm, r.notify = mn, mx, values["notify"]
+    r.last_check = r.last_views = None  # новые правила — новый отсчёт
+    r.state = "настроено — первая проверка в течение минуты"
+    await db.save(r)
+    await _auto_screen(event, p, ctx["aid"], note="✅ Автоматизация включена. Первая проверка запомнит счётчик показов, "
+                                                  f"первое решение — через {r.interval_min} мин.")
+
+
+@router.callback_query(F.data.startswith(("ads:axo:", "ads:axr:", "ads:axd:")))
+@guard(_back_profile)
+async def ads_auto_act(c: CallbackQuery):
+    from .. import adsauto
+    parts = c.data.split(":")
+    act, pid, aid = parts[1], int(parts[2]), int(parts[3])
+    p, r = await prof(pid), await _rule(pid, aid)
+    if not r:
+        return await c.answer("Автоматизация не настроена", show_alert=True)
+    note = None
+    if act == "axo":
+        r.enabled = parts[4] == "1"
+        if r.enabled:
+            r.last_check = r.last_views = None
+        await db.save(r)
+        await c.answer("Включено" if r.enabled else "Выключено")
+    elif act == "axr":
+        await c.answer("Проверяю…")
+        note = "🔁 " + await adsauto.run_rule(r, None)
+    else:
+        await db.delete(r)
+        await c.answer("Удалено")
+    await _auto_screen(c, p, aid, note=note)
+
+
+@router.callback_query(F.data.startswith("ads:axl:"))
+@guard(_back_profile)
+async def ads_auto_list(c: CallbackQuery):
+    p = await prof(c.data.split(":")[2])
+    rules = await db.all_(db.AdsAuto, db.AdsAuto.profile_id == p.id)
+    titles = {}
+    if rules:
+        try:
+            res = await client(p).call("getAdsById", ad_ids=[r.ad_id for r in rules])
+            titles = {x["ad_id"]: x for x in res or []}
+        except AdsError:
+            pass
+    rows = [[(("🟢 " if r.enabled else "⏸ ") + (titles.get(r.ad_id, {}).get("title") or f"#{r.ad_id}")[:24]
+              + (f" · {money(titles[r.ad_id].get('cpm'), titles[r.ad_id].get('currency'))}" if r.ad_id in titles else ""),
+              f"ads:ax:{p.id}:{r.ad_id}")] for r in rules]
+    rows.append([("📋 Объявления", f"ads:l:{p.id}:0"), ("⬅️ К профилю", f"ads:p:{p.id}")])
+    await show(c, f"🤖 <b>Авто-CPM · {h(p.name)}</b>\n" + (
+        f"Правил: {len(rules)}, работают: {sum(r.enabled for r in rules)}" if rules else
+        "Пока ни одного. Открой объявление → «🤖 Автоматизация CPM»."), kb(*rows))

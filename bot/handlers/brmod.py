@@ -1,0 +1,225 @@
+"""🧩 Модификации → 💾 Backup-Restore (distillium/remnawave-backup-restore), без терминала.
+Бот ставит их скрипт, сам пишет config.env (токен бота, chat id, топик, папка панели, срок хранения) и cron.
+Восстановление и полное меню rw-backup — во встроенном терминале (у них это интерактивно)."""
+import json
+
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery
+
+from .. import brscripts, crypto, db, ssh, terminal
+from ..config import OWNER_ID
+from ..forms import Field, form, start_form
+from ..runner import MARK_RE, run_task
+from ..ui import Card, chat_id, h, kb, say, show
+
+router = Router(name="brmod")
+KIND = "backup_restore"
+
+
+async def _mod(pid: int) -> db.Mod | None:
+    rows = await db.all_(db.Mod, db.Mod.kind == KIND, db.Mod.panel_id == int(pid))
+    return rows[0] if rows else None
+
+
+def _conf(m: db.Mod | None) -> dict:
+    try:
+        return json.loads(crypto.dec(m.secrets_enc)) if m and m.secrets_enc else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+async def _server(p: db.Panel) -> db.Server | None:
+    return await db.get(db.Server, p.server_id) if p.server_id else None
+
+
+async def _status(server: db.Server) -> dict:
+    try:
+        _, out = await ssh.run(server, brscripts.STATUS, timeout=60)
+    except Exception as e:  # noqa: BLE001
+        return {"ERR_SSH": str(e)}
+    return dict(MARK_RE.findall(out))
+
+
+def _sched_label(key: str) -> str:
+    return brscripts.SCHEDULES.get(key, ("?", ""))[0]
+
+
+@router.callback_query(F.data.startswith("br:v:"))
+async def br_view(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    p = await db.get(db.Panel, c.data.split(":")[2])
+    i = p.id
+    server = await _server(p)
+    if not server:
+        return await show(c, "💾 <b>Backup-Restore</b>\n\nСтавится на сервер панели по SSH, а он не привязан.",
+                          kb([("🖥 Сервер панели", f"pn:srv:{i}")], [("⬅️ Модификации", f"mod:p:{i}")]))
+    await c.answer("Смотрю сервер…")
+    m, st = await _mod(i), await _status(server)
+    conf = _conf(m)
+    if st.get("ERR_SSH"):
+        return await show(c, f"❌ SSH: <code>{h(st['ERR_SSH'])}</code>", kb([("⬅️ Модификации", f"mod:p:{i}")]))
+    about = ("Популярный бэкапер Remnawave (github.com/distillium/remnawave-backup-restore): по расписанию делает "
+             "архив базы и папки панели и шлёт его <b>в своего Telegram-бота</b>. Настраиваю его без терминала. "
+             "Это отдельно от «💾 Бэкапы панели» в карточке — тот бэкапер встроен в vpn-master.")
+    if st.get("BR_INSTALLED") != "1":
+        return await show(c, f"💾 <b>Backup-Restore · {h(p.name)}</b> — не установлен\n\n{about}\n\n"
+                             "Понадобится бот для бэкапов (@BotFather → /newbot) и chat ID, куда слать архивы "
+                             "(по умолчанию — тебе в личку; напиши этому боту /start, чтобы он мог писать).",
+                          kb([("🧰 Установить", f"br:cfg:{i}:new", "success")], [("⬅️ Модификации", f"mod:p:{i}")]))
+    last = (st.get("BR_LAST") or "").split("|")
+    rows = [("Версия", st.get("BR_VERSION") or "?"),
+            ("Сервер", f"{server.name} ({server.host})"),
+            ("Расписание", _sched_label(conf.get("schedule")) if conf.get("schedule") else (st.get("BR_CRON") or "выкл")),
+            ("Хранить", f"{conf.get('keep', 7)} дн."),
+            ("Куда", f"chat {m.admin_ids}" + (f", топик {conf['thread']}" if conf.get("thread") else "") if m and m.admin_ids else "—"),
+            ("Архивов на сервере", st.get("BR_COUNT") or "0"),
+            ("Последний", f"{last[2]} · {last[1]}" if len(last) == 3 else "ещё не было")]
+    note = f"⚠️ Последняя ошибка в логе: {h(st['BR_ERR'])}" if st.get("BR_ERR") else None
+    await show(c, "", kb(
+        [("▶️ Бэкап сейчас", f"br:now:{i}", "success"), ("⏰ Расписание", f"br:sch:{i}")],
+        [("🤖 Бот и чат", f"br:cfg:{i}:tg"), ("🗓 Срок хранения", f"br:keep:{i}")],
+        [("♻️ Восстановить (терминал)", f"br:rs:{i}"), ("📋 Меню rw-backup", f"br:menu:{i}")],
+        [("⬆️ Обновить скрипт", f"br:upd:{i}"), ("🗑 Удалить", f"br:del:{i}", "danger")],
+        [("⬅️ Модификации", f"mod:p:{i}")]), card=Card(f"💾 Backup-Restore · {p.name}", rows, note=note))
+
+
+# ---- установка / бот и чат
+@router.callback_query(F.data.startswith("br:cfg:"))
+async def br_cfg(c: CallbackQuery, state: FSMContext):
+    _, _, pid, mode = c.data.split(":")
+    await start_form(c, state, "br_cfg", ctx={"panel": int(pid), "mode": mode})
+
+
+@form("br_cfg", "💾 Backup-Restore", [
+    Field("token", "🤖 <b>Токен бота для бэкапов</b> (@BotFather → /newbot). Сообщение удалю.\n"
+                   "Можно отправить «-», чтобы оставить сохранённый.", secret=True),
+    Field("chat", "💬 <b>Куда слать архивы?</b> Chat ID (личка, группа <code>-100…</code>) или «-» — тебе в личку.",
+          optional=True, default="-"),
+    Field("thread", "🧵 ID топика в группе (если нужно) или «-»:", optional=True, default="-"),
+    Field("schedule", "⏰ Как часто делать бэкап?", "choice",
+          choices=[(v[0], k) for k, v in brscripts.SCHEDULES.items() if k != "off"]),
+])
+async def br_cfg_done(event, values, ctx):
+    p = await db.get(db.Panel, ctx["panel"])
+    server = await _server(p)
+    m = await _mod(p.id) or db.Mod(kind=KIND, panel_id=p.id)
+    tok = values["token"].strip()
+    if tok in ("-", ""):
+        if not m.bot_token_enc:
+            return await say(event, "❌ Сохранённого токена нет — нужен токен бота.", kb([("🔁 Ещё раз", f"br:cfg:{p.id}:new")]))
+        tok = crypto.dec(m.bot_token_enc)
+    import re
+    if not re.fullmatch(r"\d+:[\w-]+", tok):
+        return await say(event, "❌ Это не похоже на токен бота (123456:ABC…).", kb([("🔁 Ещё раз", f"br:cfg:{p.id}:new")]))
+    chat = (values.get("chat") or "-").strip()
+    chat = str(OWNER_ID) if chat in ("-", "") else chat
+    thread = (values.get("thread") or "-").strip()
+    thread = "" if thread in ("-", "") else thread
+    if not chat.lstrip("-").isdigit() or (thread and not thread.isdigit()):
+        return await say(event, "❌ Chat ID и топик — числа.", kb([("🔁 Ещё раз", f"br:cfg:{p.id}:new")]))
+    conf = {**_conf(m), "thread": thread, "schedule": values.get("schedule") or _conf(m).get("schedule") or "24h"}
+    conf.setdefault("keep", 7)
+    m.bot_token_enc, m.admin_ids, m.server_id = crypto.enc(tok), chat, server.id
+    m.secrets_enc = crypto.enc(json.dumps(conf))
+    await db.save(m)
+    await _apply(event, p, server, m, fresh=ctx.get("mode") == "new")
+
+
+async def _apply(event, p: db.Panel, server: db.Server, m: db.Mod, fresh: bool):
+    conf = _conf(m)
+    bot: Bot = event.bot
+    chat = chat_id(event)
+    r = await run_task(bot, chat, server, "Backup-Restore: " + ("установка" if fresh else "настройка"),
+                       brscripts.install(token=crypto.dec(m.bot_token_enc), chat=m.admin_ids or str(OWNER_ID),
+                                         thread=conf.get("thread", ""), schedule=conf.get("schedule", "24h"),
+                                         keep=int(conf.get("keep", 7)), fresh=fresh), timeout=600)
+    await say(event, ("✅ Backup-Restore настроен: " + _sched_label(conf.get("schedule", "24h")) +
+                      f", хранить {conf.get('keep', 7)} дн. Нажми «▶️ Бэкап сейчас» — проверить, что архив приходит.")
+              if r.ok else "❌ Не получилось — лог выше.",
+              kb([("▶️ Бэкап сейчас", f"br:now:{p.id}")] if r.ok else [], [("💾 Backup-Restore", f"br:v:{p.id}")]))
+
+
+async def _ctx(c: CallbackQuery):
+    p = await db.get(db.Panel, c.data.split(":")[2])
+    return p, await _server(p), await _mod(p.id)
+
+
+@router.callback_query(F.data.startswith("br:sch:"))
+async def br_schedule(c: CallbackQuery):
+    parts = c.data.split(":")
+    p, server, m = await _ctx(c)
+    if not (m and m.bot_token_enc):
+        return await c.answer("Сначала «🤖 Бот и чат»", show_alert=True)
+    if len(parts) > 3:
+        await c.answer()
+        m.secrets_enc = crypto.enc(json.dumps({**_conf(m), "schedule": parts[3]}))
+        await db.save(m)
+        return await _apply(c, p, server, m, fresh=False)
+    cur = _conf(m).get("schedule")
+    await show(c, "⏰ <b>Расписание бэкапов</b> (время — UTC, бот пересчитает в часовой пояс сервера):",
+               kb(*[[(("✅ " if k == cur else "") + v[0], f"br:sch:{p.id}:{k}")] for k, v in brscripts.SCHEDULES.items()],
+                  [("⬅️ Назад", f"br:v:{p.id}")]))
+
+
+@router.callback_query(F.data.startswith("br:keep:"))
+async def br_keep(c: CallbackQuery):
+    parts = c.data.split(":")
+    p, server, m = await _ctx(c)
+    if not (m and m.bot_token_enc):
+        return await c.answer("Сначала «🤖 Бот и чат»", show_alert=True)
+    if len(parts) > 3:
+        await c.answer()
+        m.secrets_enc = crypto.enc(json.dumps({**_conf(m), "keep": int(parts[3])}))
+        await db.save(m)
+        return await _apply(c, p, server, m, fresh=False)
+    cur = int(_conf(m).get("keep", 7))
+    await show(c, "🗓 <b>Сколько дней хранить архивы на сервере?</b>",
+               kb([(("✅ " if d == cur else "") + f"{d} дн.", f"br:keep:{p.id}:{d}") for d in (3, 7, 14, 30)],
+                  [("⬅️ Назад", f"br:v:{p.id}")]))
+
+
+@router.callback_query(F.data.startswith(("br:now:", "br:upd:")))
+async def br_run(c: CallbackQuery, bot: Bot):
+    p, server, _ = await _ctx(c)
+    now = c.data.startswith("br:now:")
+    await c.answer()
+    r = await run_task(bot, c.message.chat.id, server, "rw-backup " + ("backup" if now else "update"),
+                       brscripts.BACKUP_NOW if now else brscripts.UPDATE, timeout=3900)
+    await say(c, ("✅ Готово" + (" — архив должен прийти в чат бота backup-restore." if now else
+                                 f", версия {h(r.marks.get('BR_VERSION', '?'))}.")) if r.ok else "❌ Ошибка — лог выше.",
+              kb([("💾 Backup-Restore", f"br:v:{p.id}")]))
+
+
+async def _term(c: CallbackQuery, bot: Bot, cmd: str, title: str):
+    p, server, _ = await _ctx(c)
+    await c.answer()
+    try:
+        await terminal.start(bot, c.message.chat.id, c.from_user.id, server, cmd, title)
+    except Exception as e:  # noqa: BLE001
+        await say(c, f"❌ {h(type(e).__name__)}: {h(e)}")
+
+
+@router.callback_query(F.data.startswith("br:rs:"))
+async def br_restore(c: CallbackQuery, bot: Bot):
+    await _term(c, bot, brscripts.RESTORE_CMD, "rw-backup restore")
+
+
+@router.callback_query(F.data.startswith("br:menu:"))
+async def br_menu(c: CallbackQuery, bot: Bot):
+    await _term(c, bot, brscripts.MENU_CMD, "rw-backup")
+
+
+@router.callback_query(F.data.startswith("br:del:"))
+async def br_delete(c: CallbackQuery, bot: Bot):
+    parts = c.data.split(":")
+    p, server, m = await _ctx(c)
+    if len(parts) < 4:
+        return await show(c, "🗑 <b>Удалить Backup-Restore?</b>\nУберу cron, команду rw-backup и папку скрипта. "
+                             "Архивы на сервере перенесу в /opt/vpn-master-backup. Панель не трогаю.",
+                          kb([("🗑 Удалить", f"br:del:{p.id}:y", "danger")], [("✖️ Отмена", f"br:v:{p.id}")]))
+    await c.answer()
+    r = await run_task(bot, c.message.chat.id, server, "Удаление backup-restore", brscripts.REMOVE)
+    if r.ok and m:
+        await db.delete(m)
+    await say(c, "✅ Удалён." if r.ok else "❌ Ошибка — лог выше.", kb([("⬅️ Модификации", f"mod:p:{p.id}")]))

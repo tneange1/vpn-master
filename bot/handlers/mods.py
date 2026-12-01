@@ -35,10 +35,13 @@ async def mods_panel(c: CallbackQuery):
     p = await db.get(db.Panel, c.data.split(":")[2])
     le = le_api.conf_of(await le_api.mod_for(p.id), p)
     i = p.id
+    br = await _mod("backup_restore", panel_id=i)
     await show(c, f"🧩 <b>Модификации · {h(p.name)}</b>\n\n"
                   "🔗 <b>Link Extractor</b> — сторонние ключи в подписках, группы стран, заглушки.\n"
-                  "WARP ставится в карточке ноды, бэкапы и переезд панели — «💾 Бэкапы» в карточке панели.",
+                  "💾 <b>Backup-Restore</b> — популярный бэкапер distillium: архивы по расписанию в своего бота.\n\n"
+                  "WARP ставится в карточке ноды. Встроенные бэкапы и переезд панели — «💾 Бэкапы панели» в карточке.",
                kb([(f"🔗 Link Extractor {'✅' if le else '➕ установить'}", f"lx:v:{i}")],
+                  [(f"💾 Backup-Restore {'✅' if br and br.bot_token_enc else '➕'}", f"br:v:{i}")],
                   [("⬅️ К панели", f"pn:v:{i}")]))
 
 

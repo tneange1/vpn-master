@@ -865,7 +865,7 @@ async def lx_settings(c: CallbackQuery):
         [("🔄 Интервал обновления", f"lx:f:lx_refresh:{pid}"), ("🧩 Заглушка", f"lx:stub:{pid}")],
         [("🔑 Токен из панели", f"lx:rwt:{pid}"), ("✏️ Токен вручную", f"lx:f:lx_rwtok:{pid}")],
         [("🔔 Слать мне", f"lx:ntf:{pid}:me"), ("↩️ Как в .env", f"lx:ntf:{pid}:reset"), ("🔔 Тест", f"lx:test:{pid}")],
-        [("🌐 Домен панели", f"lx:f:lx_domain:{pid}"), ("🔐 Пароль страницы", f"lx:pass:{pid}")],
+        [("🌐 Домен панели", f"lx:f:lx_domain:{pid}"), ("🔐 Вход на страницу", f"lx:lg:{pid}")],
         [(("✅" if au else "⬜") + " Автообновление экстрактора", f"lx:tg:{pid}:autoUpdate")],
         [(("✅" if rau else "⬜") + " Автообновление Remnawave", f"lx:tg:{pid}:remnawaveAutoUpdate")],
         [(f"💾 Бэкап каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}")],
@@ -962,7 +962,7 @@ async def lx_pass(c: CallbackQuery):
     url = le_api.conf_of(await le_api.mod_for(p.id), p).get("url", "")
     await show(c, f"🔐 <b>Пароль страницы экстрактора</b>\n\n<tg-spoiler>{h(sec.get('adminPassword'))}</tg-spoiler>\n\n"
                   f"Страница: <code>{h(url)}/</code>",
-               kb([("🔄 Сменить пароль", f"lx:passn:{pid}")], [("⬅️ Назад", f"lx:set:{pid}")]))
+               kb([("🔄 Сменить пароль", f"lx:passn:{pid}")], [("⬅️ Назад", f"lx:lg:{pid}")]))
 
 
 @router.callback_query(F.data.startswith("lx:passn:"))
@@ -972,7 +972,67 @@ async def lx_pass_new(c: CallbackQuery):
         await _settings_post(pid, {"regeneratePassword": True})
     except LeError as e:
         return await c.answer(str(e)[:190], show_alert=True)
-    await show(c, "✅ Пароль сменён.", kb([("🔐 Показать", f"lx:pass:{pid}")], [("⬅️ Назад", f"lx:set:{pid}")]))
+    await show(c, "✅ Пароль сменён.", kb([("🔐 Показать", f"lx:pass:{pid}")], [("⬅️ Назад", f"lx:lg:{pid}")]))
+
+
+# ---- вход на страницу: Telegram (OpenID Connect) и/или пароль
+@router.callback_query(F.data.startswith("lx:lg:"))
+async def lx_login(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid = int(parts[2])
+    try:
+        if len(parts) > 3:
+            body = {"pw": {"passwordLogin": parts[4] == "1"} if len(parts) > 4 else {},
+                    "off": {"tgClientId": ""}}.get(parts[3], {})
+            if body:
+                await _settings_post(pid, body)
+        async with await le_api.for_panel(pid) as le:
+            st = await le.state()
+    except LeError as e:
+        return await c.answer(str(e)[:190], show_alert=True)
+    s = st.get("settings", {})
+    p = await db.get(db.Panel, pid)
+    tg_on, pw_on = bool(s.get("tgLogin")), s.get("passwordLogin") is not False
+    ids = s.get("tgAllowedIds") or ""
+    cb = le_api.page_url(p) + "api/tg/callback"
+    text = "\n".join([
+        "🔐 <b>Вход на страницу экстрактора</b>", "",
+        f"✈️ Через Telegram: <b>{'вкл' if tg_on else 'выкл'}</b>"
+        + (f" · бот <code>{h(s.get('tgClientId'))}</code> · пускаю ID: <code>{h(ids or 'админы из .env')}</code>" if tg_on else ""),
+        f"🔑 По паролю: <b>{'вкл' if pw_on else 'выкл'}</b>", "",
+        "Как включить вход через Telegram:",
+        "1. @BotFather → открой мини-апп → свой бот → <b>Login Widget</b> (можно тот же бот, что для входа в панель).",
+        f"2. В <b>Allowed URLs</b> добавь:\n<code>{h(cb)}</code>",
+        "3. Скопируй <b>Client ID</b> и <b>Client Secret</b> → «✈️ Настроить Telegram-вход».",
+        "Пароль можно выключить, только когда вход через Telegram настроен."])
+    rows = [[("✈️ Настроить Telegram-вход", f"lx:f:lx_tgl:{pid}", "success" if not tg_on else None)]]
+    if tg_on:
+        rows.append([("👥 Кому можно входить", f"lx:f:lx_tgids:{pid}"), ("❌ Выключить Telegram", f"lx:lg:{pid}:off")])
+    rows.append([(("✅" if pw_on else "⬜") + " Вход по паролю", f"lx:lg:{pid}:pw:{0 if pw_on else 1}"),
+                 ("🔐 Пароль", f"lx:pass:{pid}")])
+    rows.append([("⬅️ Назад", f"lx:set:{pid}")])
+    await show(c, text, kb(*[[b[:2] if len(b) > 2 and b[2] is None else b for b in r] for r in rows]))
+
+
+@form("lx_tgl", "✈️ Вход через Telegram", [
+    Field("cid", "<b>Client ID</b> из BotFather → Login Widget (число):"),
+    Field("sec", "<b>Client Secret</b> (сообщение удалю):", secret=True),
+    Field("ids", "Чьи Telegram ID пускать? Через запятую. «-» — только тебя.", optional=True, default="-"),
+])
+async def lx_tgl_done(event, values, ctx):
+    from ..config import OWNER_ID
+    ids = values.get("ids") or "-"
+    ids = str(OWNER_ID) if ids.strip() in ("-", "") else ids
+    try:
+        await _settings_post(ctx["panel"], {"tgClientId": values["cid"].strip(), "tgClientSecret": values["sec"],
+                                            "tgAllowedIds": ids})
+    except LeError as e:
+        return await say(event, f"⚠️ {h(e)}", kb([("🔁 Ещё раз", f"lx:f:lx_tgl:{ctx['panel']}")]))
+    await say(event, "✅ Вход через Telegram включён — на странице появилась кнопка «Войти через Telegram». "
+                     "Проверь вход, потом можно выключить пароль.", kb([("⬅️ Вход на страницу", f"lx:lg:{ctx['panel']}")]))
+
+
+_setting_form("lx_tgids", "👥 Кому можно входить", "Telegram ID через запятую:", "tgAllowedIds", back="lg")
 
 
 # ================================================================== обновления

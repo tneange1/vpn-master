@@ -50,6 +50,83 @@ function bearerOk(req) {
   return false;
 }
 const authed = (req) => checkToken(cookies(req).le_session) || bearerOk(req);
+const sessionCookie = () => `le_session=${makeToken()}; Path=${BASE}; HttpOnly; SameSite=Lax; Max-Age=604800; Secure`;
+
+// ---------- вход через Telegram (OpenID Connect, https://core.telegram.org/bots/telegram-login) ----------
+const TG_ISS = 'https://oauth.telegram.org';
+const oidcPending = new Map(); // state → { verifier, exp, redirect }
+let jwksCache = { at: 0, keys: [] };
+const b64u = (b) => Buffer.from(b).toString('base64url');
+async function tgKeys(force) {
+  if (!force && Date.now() - jwksCache.at < 3600e3 && jwksCache.keys.length) return jwksCache.keys;
+  const r = await fetch(`${TG_ISS}/.well-known/jwks.json`, { signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`JWKS HTTP ${r.status}`);
+  jwksCache = { at: Date.now(), keys: (await r.json()).keys || [] };
+  return jwksCache.keys;
+}
+async function verifyIdToken(tok, clientId) {
+  const [h64, p64, s64] = String(tok || '').split('.');
+  if (!s64) throw new Error('пустой id_token');
+  const head = JSON.parse(Buffer.from(h64, 'base64url')); const claims = JSON.parse(Buffer.from(p64, 'base64url'));
+  let jwk = (await tgKeys()).find((k) => k.kid === head.kid);
+  if (!jwk) jwk = (await tgKeys(true)).find((k) => k.kid === head.kid);
+  if (!jwk) throw new Error('ключ подписи Telegram не найден');
+  const key = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+  const data = Buffer.from(`${h64}.${p64}`); const sig = Buffer.from(s64, 'base64url');
+  const alg = head.alg;
+  let ok;
+  if (alg === 'RS256') ok = crypto.verify('sha256', data, key, sig);
+  else if (alg === 'ES256' || alg === 'ES256K') ok = crypto.verify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, sig);
+  else if (alg === 'EdDSA') ok = crypto.verify(null, data, key, sig);
+  else throw new Error(`алгоритм ${alg} не поддерживается`);
+  if (!ok) throw new Error('подпись id_token неверна');
+  if (claims.iss !== TG_ISS) throw new Error('чужой iss');
+  const aud = Array.isArray(claims.aud) ? claims.aud.map(String) : [String(claims.aud)];
+  if (!aud.includes(String(clientId))) throw new Error('id_token не для этого бота');
+  if (!claims.exp || claims.exp * 1000 < Date.now() - 60e3) throw new Error('id_token просрочен');
+  return claims;
+}
+function publicHost(req) {
+  return PANEL_DOMAIN() || String(req.headers['x-forwarded-host'] || req.headers.host || '').split(':')[0].toLowerCase();
+}
+const redirect = (res, to, extra = {}) => { res.writeHead(302, { Location: to, 'Cache-Control': 'no-store', ...extra }); res.end(); };
+async function tgStart(req, res) {
+  const t = store.tgLogin();
+  if (!t) return send(res, 404, { error: 'вход через Telegram не настроен' });
+  const state = crypto.randomBytes(18).toString('base64url'); const verifier = crypto.randomBytes(48).toString('base64url');
+  const redirectUri = `https://${publicHost(req)}${BASE}/api/tg/callback`;
+  for (const [k, v] of oidcPending) if (v.exp < Date.now()) oidcPending.delete(k);
+  oidcPending.set(state, { verifier, exp: Date.now() + 600e3, redirectUri });
+  const q = new URLSearchParams({ client_id: t.clientId, redirect_uri: redirectUri, response_type: 'code', scope: 'openid profile',
+    state, code_challenge: b64u(crypto.createHash('sha256').update(verifier).digest()), code_challenge_method: 'S256' });
+  return redirect(res, `${TG_ISS}/auth?${q}`, { 'Set-Cookie': `le_oidc=${state}; Path=${BASE}; HttpOnly; SameSite=Lax; Max-Age=600; Secure` });
+}
+async function tgCallback(req, res, query) {
+  const back = (err) => redirect(res, `${BASE}/${err ? `?err=${encodeURIComponent(err)}` : ''}`,
+    err ? { 'Set-Cookie': `le_oidc=; Path=${BASE}; Max-Age=0` } : { 'Set-Cookie': [sessionCookie(), `le_oidc=; Path=${BASE}; Max-Age=0`] });
+  const t = store.tgLogin();
+  if (!t) return back('Вход через Telegram выключен');
+  if (query.get('error')) return back(`Telegram: ${query.get('error')}`);
+  const st = query.get('state') || ''; const pend = oidcPending.get(st);
+  oidcPending.delete(st);
+  if (!pend || pend.exp < Date.now() || cookies(req).le_oidc !== st) return back('Сессия входа устарела, попробуй ещё раз');
+  try {
+    const r = await fetch(`${TG_ISS}/token`, {
+      method: 'POST', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${Buffer.from(`${t.clientId}:${t.clientSecret}`).toString('base64')}` },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: query.get('code') || '', redirect_uri: pend.redirectUri, client_id: t.clientId, code_verifier: pend.verifier }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.id_token) return back(`Telegram не выдал токен: ${j.error_description || j.error || r.status}`);
+    const c = await verifyIdToken(j.id_token, t.clientId);
+    const uid = String(c.id || c.sub || '');
+    if (!t.allowed.includes(uid)) {
+      notify.send?.(`⛔️ Попытка входа на страницу экстрактора через Telegram: ${notify.esc ? notify.esc(c.name || '') : ''} (id ${uid})`);
+      return back(`Telegram ID ${uid} не в списке разрешённых`);
+    }
+    return back('');
+  } catch (e) { return back(`Ошибка входа: ${e.message}`); }
+}
 
 function send(res, status, body, type = 'application/json; charset=utf-8', extra = {}) {
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body));
@@ -94,7 +171,11 @@ async function handleAdmin(req, res, pathname) {
   const route = `${req.method} ${sub.slice(4)}`;
   if (req.method !== 'GET') userCache.clear();
   try {
+    if (route === 'GET /auth') return send(res, 200, { password: store.cfg('passwordLogin') !== false, telegram: !!store.tgLogin() });
+    if (route === 'GET /tg/start') return tgStart(req, res);
+    if (route === 'GET /tg/callback') return tgCallback(req, res, new URL(req.url, 'http://x').searchParams);
     if (route === 'POST /login') {
+      if (store.cfg('passwordLogin') === false) return send(res, 403, { error: 'Вход по паролю выключен — войди через Telegram' });
       if (Date.now() < loginBlockedUntil) return send(res, 429, { error: 'Слишком много попыток, подожди минуту' });
       const { password } = await readBody(req);
       const a = Buffer.from(String(password || '')); const b = Buffer.from(ADMIN_PASSWORD());
@@ -103,7 +184,7 @@ async function handleAdmin(req, res, pathname) {
         return send(res, 401, { error: 'Неверный пароль' });
       }
       loginFails = 0;
-      return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': `le_session=${makeToken()}; Path=${BASE}; HttpOnly; SameSite=Lax; Max-Age=604800; Secure` });
+      return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': sessionCookie() });
     }
     if (route === 'POST /logout') return send(res, 200, { ok: true }, undefined, { 'Set-Cookie': `le_session=; Path=${BASE}; Max-Age=0` });
     if (!authed(req)) return send(res, 401, { error: 'unauthorized' });

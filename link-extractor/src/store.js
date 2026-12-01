@@ -40,6 +40,7 @@ const ENV_IMPORT = {
 const DEFAULTS = {
   panelName: '', panelDomain: '', subPathPrefix: '', onlyActive: true, autoUpdate: true, updateIntervalMinutes: 10,
   remnawaveAutoUpdate: false, remnawaveUpdateHours: 24, backupHours: 24, backupKeep: 14, backupToTelegram: true,
+  passwordLogin: true, tgClientId: '', tgAllowedIds: '',
 };
 const randomSecret = (n) => crypto.randomBytes(n).toString('base64url').slice(0, n);
 
@@ -532,7 +533,14 @@ async function add(text, { title, userAgent = 'auto', scope = 'new', tag } = {})
 }
 
 function list() { return state.sources; }
-function settings() { const { remnawaveToken, ...rest } = state.settings; return { ...rest, remnawaveTokenSet: !!remnawaveToken }; }
+function settings() { const { remnawaveToken, ...rest } = state.settings; return { ...rest, remnawaveTokenSet: !!remnawaveToken, tgLogin: tgLogin() !== null }; }
+// Вход через Telegram (OpenID Connect): client id/secret из BotFather → Login Widget.
+function tgLogin() {
+  const id = String(state.settings.tgClientId || ''); const secret = secrets().tgClientSecret || '';
+  if (!id || !secret) return null;
+  const ids = String(state.settings.tgAllowedIds || process.env.TG_ADMIN_IDS || '').split(/[,\s]+/).filter((x) => /^\d+$/.test(x));
+  return { clientId: id, clientSecret: secret, allowed: ids };
+}
 function getSecrets() { return { adminPassword: secrets().adminPassword, apiToken: secrets().apiToken }; }
 
 async function update(id, patch) {
@@ -596,6 +604,22 @@ async function setSettings(patch) {
   for (const k of ['onlyActive', 'autoUpdate', 'remnawaveAutoUpdate', 'backupToTelegram']) if (typeof patch[k] === 'boolean') st[k] = patch[k];
   num('updateIntervalMinutes', 1, 1440); num('remnawaveUpdateHours', 1, 720); num('backupHours', 1, 720); num('backupKeep', 1, 100);
   if (patch.regeneratePassword === true) state.secrets.adminPassword = randomSecret(24);
+  if (patch.tgClientId !== undefined) {
+    const id = String(patch.tgClientId || '').trim();
+    if (id && !/^\d{5,15}$/.test(id)) throw new Error('Client ID — число (id бота)');
+    st.tgClientId = id;
+    if (!id) { delete state.secrets.tgClientSecret; st.passwordLogin = true; }
+  }
+  if (typeof patch.tgClientSecret === 'string' && patch.tgClientSecret.trim()) state.secrets.tgClientSecret = patch.tgClientSecret.trim();
+  if (patch.tgAllowedIds !== undefined) {
+    const ids = String(patch.tgAllowedIds || '').split(/[,\s]+/).filter(Boolean);
+    if (ids.some((x) => !/^\d{3,20}$/.test(x))) throw new Error('Telegram ID — числа через запятую');
+    st.tgAllowedIds = ids.join(',');
+  }
+  if (typeof patch.passwordLogin === 'boolean') {
+    if (!patch.passwordLogin && !tgLogin()) throw new Error('Сначала настрой вход через Telegram — иначе на страницу будет не войти');
+    st.passwordLogin = patch.passwordLogin;
+  }
   applyConfig();
   if (patch.notifyChatId !== undefined) {
     const c = String(patch.notifyChatId || '').trim();
@@ -722,4 +746,4 @@ function groupsSummary() {
   return list;
 }
 
-module.exports = { cfg, getSecrets, exportBackup, exportState, restoreState, groupsSummary, expandGroup, syncGroups, groupsInfo: () => state.groups, resolveMarker, syncHosts, init, preview, add, list, update, remove, refresh, settings, setSettings, extraFor, hasAnySources, totalActive, decodeLinks, UA_PRESETS, uaLabel };
+module.exports = { cfg, tgLogin, getSecrets, exportBackup, exportState, restoreState, groupsSummary, expandGroup, syncGroups, groupsInfo: () => state.groups, resolveMarker, syncHosts, init, preview, add, list, update, remove, refresh, settings, setSettings, extraFor, hasAnySources, totalActive, decodeLinks, UA_PRESETS, uaLabel };

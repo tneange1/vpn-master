@@ -168,9 +168,13 @@ async def su_menu(c: CallbackQuery):
                 f"Проверка: {h(when)} — {RESULT.get(st.get('result'), h(st.get('result')))} {h(msg)}\n"
                 f"Ветка: <code>{h(await db.setting('autoupdate_branch', 'main'))}</code>")
     rows = [[("🔍 Проверить", "su:check"), ("⬆️ Обновить сейчас", "su:now")],
-            [(("✅ " if minutes == m else "") + label, f"su:i:{m}") for label, m in selfupdate.INTERVALS],
+            [(("✅ " if minutes == m else "") + label, f"su:i:{m}") for label, m in selfupdate.INTERVALS[:3]],
+            [(("✅ " if minutes == m else "") + label, f"su:i:{m}") for label, m in selfupdate.INTERVALS[3:]],
             [("📜 Лог", "su:log"), ("⬅️ Назад", "bot")]]
-    await show(c, text + f"\n\nАвтоматически: {'выкл' if not minutes else f'каждые {minutes} мин'}", kb(*rows))
+    auto = ("выкл" if not minutes else "⚡ сразу после коммита (проверка раз в минуту)" if minutes == 1
+            else f"каждые {minutes} мин")
+    await show(c, text + f"\n\nАвтоматически: {auto}\n<i>Пока бот что-то ставит на сервере, автообновление ждёт.</i>",
+               kb(*rows))
 
 
 @router.callback_query(F.data.startswith("su:i:"))

@@ -45,8 +45,35 @@ def _render(title: str, server: str, body: str, status: str, steps: list | None 
     return f"{done}{status} <b>{h(title)}</b> · <code>{h(server)}</code>\n<pre>{h(tail) or '…'}</pre>"
 
 
+_BUSY = 0
+
+
+def _busy(delta: int) -> None:
+    """data/busy.flag, пока идут задачи на серверах: updater не перезапускает бота посреди установки."""
+    global _BUSY
+    from . import config
+    _BUSY = max(0, _BUSY + delta)
+    f = config.DATA_DIR / "busy.flag"
+    try:
+        if _BUSY:
+            f.write_text(str(_BUSY))
+        else:
+            f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 async def run_task(bot: Bot, chat_id: int, server: db.Server, title: str, script: str,
                    timeout: int = 2400) -> Result:
+    _busy(1)
+    try:
+        return await _run_task(bot, chat_id, server, title, script, timeout)
+    finally:
+        _busy(-1)
+
+
+async def _run_task(bot: Bot, chat_id: int, server: db.Server, title: str, script: str,
+                    timeout: int = 2400) -> Result:
     """Выполнить скрипт с живым логом. Если действие запущено кнопкой/формой — лог идёт в то же
     сообщение (а не новое), в конце — «⬅️ Назад» на прежний экран и «🏠 Меню»."""
     ctx = CTX.get()

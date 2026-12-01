@@ -2,7 +2,8 @@
 # Сайдкар автообновления VPN Master. Работает в контейнере docker:cli с доступом к docker.sock
 # и папкой проекта, смонтированной по тому же пути, что и на хосте.
 # Управляется файлами в ./data (их пишет бот):
-#   autoupdate.interval — минуты между проверками (0 = только по кнопке)
+#   autoupdate.interval — минуты между проверками (0 = только по кнопке, 1 = «сразу»: git fetch раз в минуту)
+#   busy.flag           — бот выполняет задачу на сервере: автообновление ждёт
 #   autoupdate.branch   — ветка (по умолчанию main)
 #   update.request      — разовая проверка/обновление «сейчас»
 #   shutdown.request    — бот переехал на другой сервер: гасим этот экземпляр насовсем
@@ -46,7 +47,10 @@ while true; do
   NOW=$(date +%s); LAST=$(cat "$D/autoupdate.last" 2>/dev/null | tr -dc 0-9); LAST=${LAST:-0}
   GO=0; MODE=""
   [ -f "$D/update.request" ] && { GO=1; MODE=$(cat "$D/update.request"); rm -f "$D/update.request"; }
-  if [ "$INTERVAL" -gt 0 ] && [ $((NOW - LAST)) -ge $((INTERVAL * 60)) ]; then GO=1; fi
+  if [ "$INTERVAL" -gt 0 ] && [ $((NOW - LAST)) -ge $((INTERVAL * 60)) ]; then
+    # бот сейчас что-то ставит на сервере — автоматически не перезапускаем (флаг старше 2 ч не считается)
+    if [ -f "$D/busy.flag" ] && [ $((NOW - $(stat -c %Y "$D/busy.flag"))) -lt 7200 ]; then :; else GO=1; fi
+  fi
   if [ "$GO" = 1 ]; then
     echo "$NOW" > "$D/autoupdate.last"
     if ! git fetch -q origin "$BRANCH" 2>>"$D/updater.log"; then

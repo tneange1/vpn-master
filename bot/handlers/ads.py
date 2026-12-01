@@ -909,14 +909,18 @@ async def _auto_badge(pid: int, aid: int) -> str:
     return " · 🤖 авто" if r and r.enabled else ""
 
 
+def _step(v: float, pct: bool, cur: str | None) -> str:
+    return f"{v:g}%" if pct else money(v, cur)
+
+
 def _rule_rows(r: db.AdsAuto, cur: str | None) -> list:
-    unit = "%" if r.pct else (cur or "")
+    low = "нет показов" if r.low_views == 0 else f"≤ {r.low_views} показов"
     return [
-        ("Проверка", f"каждые {r.interval_min} мин"),
-        ("Поднять CPM", f"если показов за интервал ≤ {r.low_views}: +{r.step_up:g} {unit}"),
-        ("Снизить CPM", f"если показов ≥ {r.high_views}: −{r.step_down:g} {unit}" if r.high_views else "не снижать"),
-        ("Границы CPM", f"{money(r.min_cpm, cur)} … " + (money(r.max_cpm, cur) if r.max_cpm else "без потолка")),
-        ("Уведомления", {"all": "о каждом изменении", "limits": "только упор в границы", "off": "выкл"}.get(r.notify, r.notify)),
+        ("⏱ Проверка", f"раз в {r.interval_min} мин"),
+        ("📈 Поднимать", f"{low} → +{_step(r.step_up, r.pct, cur)}"),
+        ("📉 Снижать", f"≥ {r.high_views} показов → −{_step(r.step_down, r.pct, cur)}" if r.high_views else "выкл"),
+        ("↕️ Границы", f"{money(r.min_cpm, cur)} … " + (money(r.max_cpm, cur) if r.max_cpm else "без потолка")),
+        ("🔔 Уведомления", {"all": "каждое изменение", "limits": "только упор в границу", "off": "выкл"}.get(r.notify, r.notify)),
     ]
 
 
@@ -948,17 +952,24 @@ async def _auto_screen(event, p: db.AdsProfile, aid: int, note: str | None = Non
     else:
         rows.append(("Автоматизация", "не настроена"))
     card = Card(f"🤖 Авто-CPM #{aid}", rows, note=note or (
-        "Бот сам двигает CPM по показам: мало показов за интервал — поднимает, много — снижает, "
-        "в заданных границах. На паузе, модерации, без бюджета или при выбранном дневном лимите — не трогает."))
+        "Раз в интервал бот смотрит, сколько было показов: мало — поднимает CPM, много — снижает, "
+        "не выходя за границы. Пауза, модерация, нет бюджета или дневной лимит — не трогает."))
     i = p.id
     btns = []
     if r:
         btns.append([("⏸ Выключить", f"ads:axo:{i}:{aid}:0")] if r.enabled
                     else [("▶️ Включить", f"ads:axo:{i}:{aid}:1", "success")])
-        btns.append([("⚙️ Изменить правила", f"ads:axs:{i}:{aid}"), ("🔁 Проверить сейчас", f"ads:axr:{i}:{aid}")])
-        btns.append([("🗑 Удалить автоматизацию", f"ads:axd:{i}:{aid}", "danger")])
+        f = lambda k, lbl: (lbl, f"ads:axf:{i}:{aid}:{k}")  # noqa: E731
+        btns += [[f("interval", "⏱ Проверка"), f("notify", "🔔 Уведомления")],
+                 [f("low", "📈 Когда поднимать"), f("up", "➕ Шаг вверх")],
+                 [f("high", "📉 Когда снижать"), f("down", "➖ Шаг вниз")],
+                 [f("min", "⬇️ Мин. CPM"), f("max", "⬆️ Макс. CPM")],
+                 [("🔀 Шаг в валюте" if r.pct else "🔀 Шаг в %", f"ads:axm:{i}:{aid}"),
+                  ("🎛 Пресеты", f"ads:axp:{i}:{aid}")],
+                 [("🔁 Проверить сейчас", f"ads:axr:{i}:{aid}"), ("🗑 Удалить", f"ads:axd:{i}:{aid}", "danger")]]
     else:
-        btns.append([("⚙️ Настроить", f"ads:axs:{i}:{aid}", "success")])
+        btns.append([("🎛 Выбрать пресет", f"ads:axp:{i}:{aid}", "success")])
+        btns.append([("✍️ Свои настройки", f"ads:axs:{i}:{aid}")])
     btns.append([("⬅️ К объявлению", f"ads:a:{i}:{aid}")])
     await show(event, "", kb(*btns), card=card)
 
@@ -1053,3 +1064,136 @@ async def ads_auto_list(c: CallbackQuery):
     await show(c, f"🤖 <b>Авто-CPM · {h(p.name)}</b>\n" + (
         f"Правил: {len(rules)}, работают: {sum(r.enabled for r in rules)}" if rules else
         "Пока ни одного. Открой объявление → «🤖 Автоматизация CPM»."), kb(*rows))
+
+
+# ---- пресеты
+PRESETS = {
+    "safe": ("🐢 Бережный", 30, 5, 3, 0.85, 1.3, 2.0, "раз в 30 мин, +5% / −3%, CPM от −15% до +30% от текущего"),
+    "mid": ("⚖️ Сбалансированный", 15, 8, 4, 0.8, 1.5, 1.7, "раз в 15 мин, +8% / −4%, CPM от −20% до +50%"),
+    "fast": ("🚀 Агрессивный", 10, 12, 5, 0.8, 2.0, 1.5, "раз в 10 мин, +12% / −5%, CPM от −20% до ×2"),
+}
+
+
+async def _avg_per_hour(p: db.AdsProfile, aid: int) -> float:
+    """Сколько показов в час объявление набирало за последние сутки (по часам, где показы были)."""
+    now = int(time.time())
+    try:
+        items = await client(p).ad_stats(aid, now - 86400, now + 60, 3600)
+    except AdsError:
+        return 0
+    hours = [x.get("views") or 0 for x in items if (x.get("views") or 0) > 0]
+    return sum(hours) / len(hours) if hours else 0
+
+
+def _preset_values(k: str, cpm: float, per_hour: float, cur: str | None) -> dict:
+    name, iv, up, down, lo, hi, fast, _ = PRESETS[k]
+    prec = 0 if cur == "XTR" else 2
+    high = int(per_hour * iv / 60 * fast) if per_hour else 0
+    return {"interval_min": iv, "low_views": 0, "high_views": max(high, 10) if high else 0, "pct": True,
+            "step_up": float(up), "step_down": float(down), "min_cpm": round(cpm * lo, prec),
+            "max_cpm": round(cpm * hi, prec), "notify": "limits"}
+
+
+@router.callback_query(F.data.startswith("ads:axp:"))
+@guard(_back_profile)
+async def ads_auto_presets(c: CallbackQuery):
+    _, _, pid, aid = c.data.split(":")
+    p = await prof(pid)
+    a = await client(p).ad(int(aid), target=False)
+    cur, cpm = a.get("currency"), float(a.get("cpm") or 0)
+    ph = await _avg_per_hour(p, int(aid))
+    lines = []
+    for k, (name, *_rest, desc) in PRESETS.items():
+        v = _preset_values(k, cpm, ph, cur)
+        low_txt = f"снижать, если ≥ {v['high_views']} показов" if v["high_views"] else "не снижать (нет данных о показах)"
+        lines.append(f"<b>{name}</b> — {desc}\n   сейчас это {money(v['min_cpm'], cur)} … {money(v['max_cpm'], cur)}, "
+                     f"поднимать при 0 показов, {low_txt}")
+    await show(c, f"🎛 <b>Пресеты авто-CPM</b>\nТекущий CPM {money(cpm, cur)}, за сутки в среднем "
+                  f"{int(ph)} показов в час.\n\n" + "\n\n".join(lines) +
+                  "\n\nПосле выбора любую настройку можно поменять отдельно.",
+               kb(*[[(PRESETS[k][0], f"ads:axpa:{pid}:{aid}:{k}")] for k in PRESETS],
+                  [("✍️ Свои настройки", f"ads:axs:{pid}:{aid}"), ("⬅️ Назад", f"ads:ax:{pid}:{aid}")]))
+
+
+@router.callback_query(F.data.startswith("ads:axpa:"))
+@guard(_back_profile)
+async def ads_auto_preset_apply(c: CallbackQuery):
+    _, _, pid, aid, k = c.data.split(":")
+    p, aid = await prof(pid), int(aid)
+    a = await client(p).ad(aid, target=False)
+    v = _preset_values(k, float(a.get("cpm") or 0), await _avg_per_hour(p, aid), a.get("currency"))
+    r = await _rule(p.id, aid) or db.AdsAuto(profile_id=p.id, ad_id=aid)
+    for f, val in v.items():
+        setattr(r, f, val)
+    r.enabled, r.last_check, r.last_views = True, None, None
+    r.state = f"пресет {PRESETS[k][0]} — первая проверка в течение минуты"
+    await db.save(r)
+    await c.answer("Готово")
+    await _auto_screen(c, p, aid, note=f"✅ Включён пресет {PRESETS[k][0]}. Любую настройку можно поменять кнопками ниже.")
+
+
+# ---- правка одной настройки
+AUTO_FIELDS = {
+    "interval": ("interval_min", Field("v", "Как часто проверять показы?", "choice",
+                                       choices=[("5 мин", 5), ("10 мин", 10), ("15 мин", 15), ("30 мин", 30),
+                                                ("1 час", 60), ("2 часа", 120), ("6 часов", 360)])),
+    "low": ("low_views", Field("v", "Поднимать CPM, если за интервал показов не больше… (0 — только когда показов нет):", "int")),
+    "high": ("high_views", Field("v", "Снижать CPM, если за интервал показов не меньше… (0 — не снижать):", "int")),
+    "up": ("step_up", Field("v", "На сколько поднимать за раз (в TON или % — как выбрано):", "num")),
+    "down": ("step_down", Field("v", "На сколько снижать за раз:", "num")),
+    "min": ("min_cpm", Field("v", "Минимальный CPM (ниже не опускать, 0 — без границы):", "num")),
+    "max": ("max_cpm", Field("v", "Максимальный CPM (выше не поднимать):", "num")),
+    "notify": ("notify", Field("v", "Уведомления:", "choice", choices=[
+        ("Каждое изменение", "all"), ("Только упор в границу", "limits"), ("Не присылать", "off")])),
+}
+for _k, (_attr, _f) in AUTO_FIELDS.items():
+    def _mk(k=_k, attr=_attr, f=_f):
+        @form(f"ads_axf_{k}", "🤖 Авто-CPM", [f])
+        async def _done(event, values, ctx):
+            p = await prof(ctx["pid"])
+            r = await _rule(p.id, ctx["aid"])
+            v = values["v"]
+            err = None
+            if k == "max" and (v <= 0 or v < r.min_cpm):
+                err = f"максимум должен быть больше нуля и не меньше минимума ({r.min_cpm:g})"
+            elif k == "min" and r.max_cpm and v > r.max_cpm:
+                err = f"минимум не может быть больше максимума ({r.max_cpm:g})"
+            elif k == "high" and v and v <= r.low_views:
+                err = f"порог снижения должен быть больше порога подъёма ({r.low_views})"
+            elif k == "low" and r.high_views and v >= r.high_views:
+                err = f"порог подъёма должен быть меньше порога снижения ({r.high_views})"
+            elif k in ("up", "down") and v <= 0:
+                err = "шаг должен быть больше нуля"
+            if err:
+                return await _auto_screen(event, p, ctx["aid"], note=f"❌ Не сохранил: {err}")
+            setattr(r, attr, v)
+            if k in ("interval", "low", "high"):
+                r.last_check = r.last_views = None  # новый отсчёт показов
+            await db.save(r)
+            await _auto_screen(event, p, ctx["aid"], note="✅ Сохранено")
+        return _done
+    _mk()
+
+
+@router.callback_query(F.data.startswith("ads:axf:"))
+async def ads_auto_field(c: CallbackQuery, state: FSMContext):
+    _, _, pid, aid, k = c.data.split(":")
+    await start_form(c, state, f"ads_axf_{k}", ctx={"pid": int(pid), "aid": int(aid)})
+
+
+@router.callback_query(F.data.startswith("ads:axm:"))
+@guard(_back_profile)
+async def ads_auto_mode(c: CallbackQuery):
+    _, _, pid, aid = c.data.split(":")
+    p, r = await prof(pid), await _rule(int(pid), int(aid))
+    a = await client(p).ad(int(aid), target=False)
+    cpm = float(a.get("cpm") or 0) or 1
+    # пересчитываем шаги, чтобы по смыслу осталось то же самое
+    if r.pct:
+        r.step_up, r.step_down = round(cpm * r.step_up / 100, 2), round(cpm * r.step_down / 100, 2)
+    else:
+        r.step_up, r.step_down = round(r.step_up / cpm * 100, 1), round(r.step_down / cpm * 100, 1)
+    r.pct = not r.pct
+    await db.save(r)
+    await _auto_screen(c, p, int(aid), note="🔀 Шаг теперь " + ("в процентах" if r.pct else "в валюте аккаунта")
+                       + " — значения пересчитаны от текущего CPM.")

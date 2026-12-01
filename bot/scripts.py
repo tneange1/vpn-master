@@ -1,4 +1,5 @@
 """Генераторы bash-скриптов. Всё, что приходит от пользователя, экранируется через shlex.quote."""
+import json
 from dataclasses import asdict, dataclass, field
 from shlex import quote as q
 
@@ -536,30 +537,79 @@ docker ps --format 'table {{{{.Names}}}}\\t{{{{.Status}}}}' | grep -i cabinet ||
 
 
 # ===================================================================== Модификации
+LE_COMPOSE = """name: link-extractor
+services:
+  link-extractor:
+    build: .
+    image: link-extractor:latest
+    container_name: link-extractor
+    hostname: link-extractor
+    restart: always
+    env_file: .env
+    volumes:
+      - ./data:/app/data
+    networks:
+      - remnawave-network
+networks:
+  remnawave-network:
+    name: remnawave-network
+    external: true
+"""
+
+
 def link_extractor_install(*, panel_name: str, panel_domain: str, sub_domain: str | None, rw_token: str,
-                           tg_token: str, tg_chat: int, proxy_auto: bool) -> str:
-    """Только экстрактор (без отдельного бота) через его install.sh. Управление — из vpn-master,
-    уведомления экстрактора идут через нашего бота владельцу."""
-    args = ["--mode", "extractor", "--yes", "--panel-name", panel_name, "--auto-update", "1",
-            "--proxy", "auto" if proxy_auto else "none", "--tg-token", tg_token, "--tg-chat", str(tg_chat),
-            "--api-token", rw_token, "--panel-domain", panel_domain]
-    if sub_domain:
-        args += ["--sub-domain", sub_domain]
+                           tg_token: str, tg_chat: int, proxy_auto: bool = False, version: str = "",
+                           bundle: str = "/tmp/vm-link-extractor.tar.gz") -> str:
+    """Экстрактор из копии внутри vpn-master (её заранее заливает lebundle.push). Ставит и обновляет:
+    код заменяется, data/ и .env остаются. Старую установку с GitHub (updater, отдельный бот) убирает."""
+    boot = json.dumps({"settings": {"_installer": True, "autoUpdate": True, "panelName": panel_name,
+                                    "remnawaveToken": rw_token}}, ensure_ascii=False)
     return _script(f"""
 need_docker
-curl -fsSL https://raw.githubusercontent.com/tneange1/link-extractor/main/install.sh -o /tmp/le-install.sh
-# LE_RESULT содержит API-токен — превращаем в скрытый маркер
-bash /tmp/le-install.sh {" ".join(q(a) for a in args)} </dev/null 2>&1 | sed -E 's/^LE_RESULT (.*)$/##VM LE_RESULT=\\1/; s/^LE_ERROR (.*)$/!! \\1/'
-rm -f /tmp/le-install.sh
-cd /opt/link-extractor
-# отдельный бот экстрактора не нужен — всё в vpn-master
-sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=extractor/' .env
+[ -f {bundle} ] || {{ echo "!! архив экстрактора не загружен"; exit 2; }}
+docker network inspect remnawave-network >/dev/null 2>&1 || docker network create remnawave-network >/dev/null
+D=/opt/link-extractor
+mkdir -p "$D" && cd "$D"
+if [ -d .git ] || [ -d updater ]; then
+  log "Убираю старую установку с GitHub (updater, отдельный бот, git)"
+  docker rm -f link-extractor-updater link-extractor-bot >/dev/null 2>&1 || true
+  rm -rf .git updater bot install.sh README.md .env.example
+fi
+rm -rf src public
+tar -xzf {bundle} -C "$D" && rm -f {bundle}
+cat > docker-compose.yml <<'VMEOF'
+{LE_COMPOSE}VMEOF
+touch .env
+sed -i '/^COMPOSE_PROFILES=/d' .env
 set_env .env TG_BOT_TOKEN {q(tg_token)}
 set_env .env TG_ADMIN_IDS {q(str(tg_chat))}
-docker rm -f link-extractor-bot >/dev/null 2>&1 || true
-docker compose up -d --remove-orphans >/dev/null 2>&1 || docker compose up -d
-log "Link Extractor работает без отдельного бота"
-docker ps --format 'table {{{{.Names}}}}\\t{{{{.Status}}}}' | grep -i link || true
+chmod 600 .env
+mkdir -p data/backups data/.updater
+FIRST=0; [ -f data/store.json ] || FIRST=1
+if [ "$FIRST" = 1 ]; then
+cat > data/bootstrap.json <<'VMEOF'
+{boot}
+VMEOF
+fi
+echo {q(version or "vm")} > data/.updater/version
+chown -R 1000:1000 data
+log "Собираю и запускаю экстрактор ({version or "vm"})"
+docker compose up -d --build --remove-orphans 2>&1 | tail -5
+for i in $(seq 1 40); do
+  docker exec link-extractor node -e 'process.exit(require("/app/data/store.json").secrets.apiToken ? 0 : 1)' >/dev/null 2>&1 && break
+  sleep 2
+done
+le_api() {{
+  docker exec -e M="$1" -e P="$2" -e B="${{3:-}}" link-extractor node -e '
+    const t = require("/app/data/store.json").secrets.apiToken;
+    fetch("http://127.0.0.1:3020/link-extractor/api" + process.env.P, {{ method: process.env.M, headers: {{ Authorization: "Bearer " + t, "Content-Type": "application/json" }}, body: process.env.B || undefined }})
+      .then((r) => r.text()).then((x) => console.log(x)).catch((e) => {{ console.error(e.message); process.exit(1); }});' 2>/dev/null
+}}
+TOKEN=$(docker exec link-extractor node -e 'console.log(require("/app/data/store.json").secrets.apiToken||"")' 2>/dev/null || true)
+[ -n "$TOKEN" ] || {{ docker logs --tail 30 link-extractor 2>&1; echo "!! экстрактор не запустился"; exit 1; }}
+le_api POST /settings '{json.dumps({"panelDomain": panel_domain})}' >/dev/null || true
+echo "##VM LE_RESULT=url=https://{sub_domain or panel_domain}/link-extractor token=$TOKEN"
+log "Link Extractor работает ({version or "vm"}), страница — только на {panel_domain}"
 """)
 
 
@@ -573,13 +623,6 @@ cd /opt/link-extractor && docker compose down || true
 echo "Контейнеры остановлены, папка /opt/link-extractor оставлена (там .env и data/)."
 """)
 
-BACKUP_RESTORE_INSTALL_CMD = ("curl -fsSLo ~/backup-restore.sh "
-                              "https://raw.githubusercontent.com/distillium/remnawave-backup-restore/main/backup-restore.sh"
-                              " && chmod +x ~/backup-restore.sh && ~/backup-restore.sh")
-BACKUP_RESTORE_MENU_CMD = "rw-backup"
-BACKUP_RESTORE_NOW = _script("rw-backup backup")
-BACKUP_RESTORE_UPDATE = _script("rw-backup update")
-
 WARP_INSTALL_CMD = "bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/install.sh)"
 WARP_UNINSTALL_CMD = "bash <(curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh)"
 # без терминала: язык ru, без WARP+ лицензии, watchdog по умолчанию (5 мин)
@@ -590,6 +633,12 @@ rm -f /tmp/warp-native.sh
 if systemctl is-active --quiet wg-quick@warp; then mark WARP ok; log "WARP работает"; else echo "!! wg-quick@warp не запущен"; exit 1; fi
 """)
 
+WARP_UNINSTALL_AUTO = _script("""
+curl -fsSL https://raw.githubusercontent.com/distillium/warp-native/main/uninstall.sh -o /tmp/warp-native-un.sh
+printf '2\\n' | bash /tmp/warp-native-un.sh 2>&1 | sed -E 's/\\x1b\\[[0-9;]*m//g' | tail -30
+rm -f /tmp/warp-native-un.sh
+systemctl is-active --quiet wg-quick@warp && {{ echo "!! wg-quick@warp всё ещё работает"; exit 1; }} || log "WARP удалён"
+""".replace("{{", "{").replace("}}", "}"))
 WARP_STATUS = _script("""
 systemctl is-active wg-quick@warp || true
 command -v wg >/dev/null && wg show warp 2>/dev/null | head -20 || echo "интерфейс warp не найден"
@@ -852,8 +901,6 @@ UPDATES = {
     "caddy": _script(_compose_restart(CADDY_DIR) + "\ncaddy_networks"),
     "nginx": _script(_compose_restart(NGINX_DIR) + "\nproxy_networks nginx"),
     "cabinet": _script(_compose_restart(CABINET_DIR)),
-    "link_extractor": _script("cd /opt/link-extractor && git pull --ff-only && docker compose up -d --build"),
-    "backup_restore": BACKUP_RESTORE_UPDATE,
 }
 
 

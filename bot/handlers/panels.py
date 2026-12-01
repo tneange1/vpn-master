@@ -69,7 +69,9 @@ async def panel_view(c: CallbackQuery):
         [("🖥 Привязать к серверу", f"pn:srv:{i}", "danger")] if not server else [],
         [("🛰 Ноды", f"pn:nodes:{i}"), ("🌐 Хосты", f"hs:list:{i}:0")],
         [("🧬 Профили", f"pn:prof:{i}"), ("👥 Сквады", f"pn:sq:{i}")],
-        [("🔗 Link Extractor", f"lx:v:{i}"), ("🧩 Модификации", f"mod:p:{i}")],
+        [("🔗 Link Extractor", f"lx:v:{i}"), ("🧩 Модификации", f"mod:p:{i}")] if p.link_extractor
+        else [("🧩 Модификации", f"mod:p:{i}")],
+        [("💾 Бэкапы панели", f"pb:l:{i}"), ("🚚 Переезд панели", f"pm:{i}")],
         [("🔑 Доступ к API", f"pn:api:{i}"), ("🖥 Сервер панели", f"pn:srv:{i}")],
         [("🩹 Фикс reverse proxy", f"pn:fix:{i}"), ("🔀 Caddy ⇄ Nginx", f"pn:sw:{i}")],
         [("🔒 Защита панели", f"sec:p:{i}"), ("⬆️ Обновления", f"upd:p:{i}")],

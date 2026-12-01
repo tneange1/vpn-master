@@ -118,3 +118,11 @@ async def upload(server: db.Server, local_path: str, remote_path: str) -> None:
     async with conn:
         async with conn.start_sftp_client() as sftp:
             await sftp.put(local_path, remote_path)
+
+
+async def download(server: db.Server, remote_path: str, local_path: str) -> None:
+    """Скачать файл с сервера по SFTP."""
+    conn = await open_server(server)
+    async with conn:
+        async with conn.start_sftp_client() as sftp:
+            await sftp.get(remote_path, local_path)

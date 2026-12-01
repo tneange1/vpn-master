@@ -8,12 +8,12 @@ from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, CallbackQuery
 
-from .. import config, db, le_api, proxy, scripts
+from .. import lebundle, config, db, le_api, proxy, scripts
 from ..forms import Field, form, start_form
 from ..le_api import LeError
 from ..rw_api import RwError
 from ..runner import run_task
-from ..ui import chat_id, h, kb, live, say, show
+from ..ui import h, kb, live, say, show
 from .panels import ensure_api_token
 
 router = Router(name="linkext")
@@ -137,9 +137,13 @@ async def install_le(bot: Bot, chat: int, p: db.Panel, server: db.Server) -> tup
     except RwError as e:
         return False, f"❌ Link Extractor: нужен API-токен панели — <code>{h(e)}</code>"
     remote = server.id != p.server_id
+    try:
+        ver = await lebundle.push(server)
+    except Exception as e:  # noqa: BLE001
+        return False, f"❌ Link Extractor: не залил код на сервер — <code>{h(e)}</code>"
     res = await run_task(bot, chat, server, "Установка Link Extractor", scripts.link_extractor_install(
         panel_name=p.name, panel_domain=p.domain, sub_domain=p.sub_domain,
-        rw_token=rw_token, tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, proxy_auto=False))
+        rw_token=rw_token, tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, version=ver))
     m = re.search(r"url=(\S*) token=(\S*)", res.marks.get("LE_RESULT", ""))
     if not (res.ok and m and m.group(2)):
         return False, "❌ Link Extractor не установился — лог выше"
@@ -984,14 +988,34 @@ async def lx_refresh_all(c: CallbackQuery):
     await lx_main(c)
 
 
+async def le_server(p: db.Panel) -> db.Server | None:
+    m = await le_api.mod_for(p.id)
+    sid = (m.server_id if m and m.server_id else None) or \
+        (p.server_id if p.sub_local else int(await db.setting(f"sub_srv:{p.id}") or 0))
+    return await db.get(db.Server, sid) if sid else None
+
+
+async def update_le(bot: Bot, chat: int, p: db.Panel) -> tuple[bool, str]:
+    """Залить текущую версию экстрактора из репозитория бота и пересобрать (data/ и настройки остаются)."""
+    server = await le_server(p)
+    if not server:
+        return False, "у экстрактора не найден сервер"
+    ver = await lebundle.push(server)
+    res = await run_task(bot, chat, server, f"Обновление Link Extractor → {ver}", scripts.link_extractor_install(
+        panel_name=p.name, panel_domain=p.domain, sub_domain=p.sub_domain, rw_token="",
+        tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, version=ver))
+    if res.ok and server.id != p.server_id:
+        await run_task(bot, chat, server, "Link Extractor → API панели", scripts.link_extractor_remote_fix(p.api_url))
+    return res.ok, ver
+
+
 @router.callback_query(F.data.startswith("lx:upd:"))
-async def lx_update(c: CallbackQuery):
-    try:
-        async with await le_api.for_panel(_p(c.data)) as le:
-            r = await le.call("POST", "/update")
-    except LeError as e:
-        return await c.answer(str(e)[:190], show_alert=True)
-    await c.answer(r.get("note") or "Запрошено", show_alert=True)
+async def lx_update(c: CallbackQuery, bot: Bot):
+    p = await db.get(db.Panel, _p(c.data))
+    await c.answer("Обновляю…")
+    ok, info = await update_le(bot, c.message.chat.id, p)
+    await say(c, f"✅ Link Extractor обновлён до {h(info)}" if ok else f"❌ Не обновился: {h(info)}",
+              kb([("🔗 К экстрактору", f"lx:v:{p.id}")]))
 
 
 @router.callback_query(F.data.startswith("lx:updrw:"))
@@ -1002,15 +1026,38 @@ async def lx_update_rw(c: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("lx:updrwy:"))
-async def lx_update_rw_yes(c: CallbackQuery):
-    pid = _p(c.data)
-    try:
-        async with await le_api.for_panel(pid) as le:
-            r = await le.call("POST", "/update-remnawave")
-    except LeError as e:
-        return await c.answer(str(e)[:190], show_alert=True)
-    await c.answer(r.get("note") or "Запрошено", show_alert=True)
-    await lx_main(c)
+async def lx_update_rw_yes(c: CallbackQuery, bot: Bot):
+    p = await db.get(db.Panel, _p(c.data))
+    server = await db.get(db.Server, p.server_id) if p.server_id else None
+    if not server:
+        return await c.answer("У панели нет сервера", show_alert=True)
+    await c.answer()
+    await run_task(bot, c.message.chat.id, server, "Обновление Remnawave", scripts.UPDATES["panel"])
+
+
+async def le_autoupdate_loop(bot: Bot) -> None:
+    """После обновления бота — обновить экстракторы, если код экстрактора в репозитории поменялся."""
+    import asyncio
+    import logging
+    await asyncio.sleep(90)
+    while True:
+        want = lebundle.version()
+        for p in await db.all_(db.Panel):
+            if not p.link_extractor:
+                continue
+            try:
+                async with await le_api.for_panel(p.id) as le:
+                    st = await le.call("GET", "/state", timeout=20)
+                cur = str(st.get("version") or "")
+                auto = (st.get("settings") or {}).get("autoUpdate", True)
+                if cur != want and auto is not False:
+                    ok, info = await update_le(bot, config.OWNER_ID, p)
+                    await bot.send_message(config.OWNER_ID, f"🔗 Link Extractor · {h(p.name)}: "
+                                           + (f"обновлён {h(cur or '?')} → {h(info)}" if ok else f"обновление не прошло ({h(info)})"),
+                                           disable_notification=True)
+            except Exception:  # noqa: BLE001
+                logging.getLogger("le").exception("автообновление экстрактора %s", p.id)
+        await asyncio.sleep(6 * 3600)
 
 
 async def backup_all() -> dict[str, bytes]:

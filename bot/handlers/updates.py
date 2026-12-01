@@ -36,7 +36,7 @@ async def upd_panel(c: CallbackQuery):
             kind = srv.proxy if srv and srv.proxy else "caddy"
             rows += [[(f"🧭 {kind.capitalize()}", f"upd:run:{kind}:{s}")]]
         if p.link_extractor:
-            rows += [[("🔗 Link Extractor", f"upd:run:link_extractor:{s}")]]
+            rows += [[("🔗 Link Extractor", f"lx:upd:{p.id}")]]
     rows += [[(f"🛰 Нода {n.name}", f"upd:run:node:{n.id}"), ("nginx self-steal", f"upd:run:selfsteal:{n.id}")] for n in nodes]
     if nodes:
         rows.append([("🛰 Все ноды панели по очереди", f"upd:allnodes:{p.id}")])

@@ -1,4 +1,4 @@
-"""Клиент HTTP-API Link Extractor (https://github.com/tneange1/link-extractor):
+"""Клиент HTTP-API Link Extractor (код в link-extractor/ этого репозитория):
 <url>/api/... с заголовком Authorization: Bearer <apiToken>. Всё, что умел его бот, делаем через это API."""
 import json
 

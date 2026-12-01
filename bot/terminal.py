@@ -1,5 +1,5 @@
 """Интерактивный терминал через Telegram: для установщиков с вопросами
-(backup-restore, warp-native) и ручной работы на сервере."""
+и ручной работы на сервере."""
 import asyncio
 import shlex
 from dataclasses import dataclass, field

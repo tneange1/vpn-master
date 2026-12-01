@@ -8,5 +8,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY bot ./bot
+# Link Extractor живёт в этом репозитории — бот сам заливает его на серверы по SSH
+COPY link-extractor ./link-extractor
 VOLUME ["/app/data"]
 CMD ["python", "-m", "bot"]

@@ -103,7 +103,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         [("↩️ Сбросить CPM на 0.10", f"ap:rc:{i}"), ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
         [("🎛 Пресет: " + (P.PRESETS[pr][0].split(" — ")[0] if pr else "свой"), f"ap:pr:{i}"), ("💱 Курс TON", f"ap:fx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
-        [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
+        [("🧹 Убрать дубли", f"ap:dd:{i}"), ("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
         card=Card(f"🤖 Автопилот · {p['name']}", rows, note=note))
 
@@ -262,13 +262,24 @@ async def stop(c: CallbackQuery):
                           kb([("⛔️ Остановить всё", f"ap:stop:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ap:v:{pid}:{k}")]))
     s = await P.load(k)
     await c.answer("Выключаю…")
-    cl = client(await prof(int(pid)))
-    for aid, _ in P.live(s):
-        await P.retire(s, cl, aid, "остановка автопилота")
-    s["on"] = False
+    msg = await P.stop_all(s, client(await prof(int(pid))))
     await P.save(k, s)
-    await _view(c, int(pid), k, note="⛔️ Всё выключено. Удаление объявлений — само, через 10+ минут… "
-                                     "если автопилот на паузе, нажми «🔄 Проверить сейчас» позже.")
+    await _view(c, int(pid), k, note=msg + "\nУдаление идёт само, даже когда автопилот на паузе.")
+
+
+@router.callback_query(F.data.startswith("ap:dd:"))
+async def dedupe(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) < 5:
+        return await show(c, "🧹 <b>Убрать дубли?</b>\nСверю объявления в Ads по названиям. Где одинаковые — оставлю одно "
+                             "(с бо́льшими показами), остальные выключу: деньги вернутся на аккаунт, удалятся через 10+ минут.",
+                          kb([("🧹 Убрать", f"ap:dd:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ap:v:{pid}:{k}")]))
+    s = await P.load(k)
+    await c.answer("Ищу дубли…")
+    msg = await P.dedupe(s, client(await prof(int(pid))))
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
 
 
 @router.callback_query(F.data.startswith("ap:ads:"))

@@ -438,6 +438,66 @@ async def sync(s: dict, cl) -> str:
     return msg
 
 
+async def dedupe(s: dict, cl) -> str:
+    """Дубли по названию объявления: оставить одно (больше показов/трат, живое, старшее), остальные —
+    деньги на аккаунт, пауза, удаление через 10+ минут."""
+    try:
+        await sync(s, cl)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ синхронизация перед чисткой дублей не удалась: {e}")
+    groups: dict[str, list[str]] = {}
+    for aid, a in s["ads"].items():
+        if a.get("state") in ("live", "parked"):
+            groups.setdefault((a.get("name") or "").strip().lower(), []).append(aid)
+    removed, total = 0, 0
+    for name, ids in groups.items():
+        if len(ids) < 2 or not name:
+            continue
+        total += len(ids) - 1
+
+        def score(x):
+            a = s["ads"][x]
+            return (a["s"].get("views", 0), a["s"].get("spent", 0), a.get("state") == "live", -a.get("created", 0))
+        ids.sort(key=score, reverse=True)
+        keep = ids[0]
+        for x in ids[1:]:
+            await retire(s, cl, x, f"дубль «{s['ads'][keep]['name']}» (оставил #{keep})")
+            if s["ads"][x].get("state") == "retiring":
+                removed += 1
+            await asyncio.sleep(0.2)
+        ka = s["ads"][keep]
+        for u in ka["bots"]:  # ссылки бота — на оставленное объявление
+            b = s["bots"].setdefault(u, {})
+            if ka["kind"] == "scout":
+                b.pop("scout" if ka.get("state") == "parked" else "parked", None)
+                b["parked" if ka.get("state") == "parked" else "scout"] = keep
+        s["wave_ads"] = [w for w in s.get("wave_ads") or [] if s["ads"].get(w, {}).get("state") == "live"]
+    left = sum(1 for a in s["ads"].values() if a.get("state") in ("live", "parked"))
+    msg = (f"🧹 Дубли: нашёл {total}, выключил {removed} — удалятся сами через 10+ минут. Осталось объявлений: {left}"
+           if total else f"🧹 Дублей нет. Объявлений: {left}")
+    note(s, msg)
+    return msg
+
+
+async def stop_all(s: dict, cl) -> str:
+    """Выключить всё: сначала сверка с Ads (чтобы не пропустить незнакомые), потом живые и АФК — в удаление."""
+    try:
+        await sync(s, cl)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ синхронизация перед остановкой не удалась: {e}")
+    todo = [aid for aid, a in s["ads"].items() if a.get("state") in ("live", "parked")]
+    for aid in todo:
+        await retire(s, cl, aid, "остановка автопилота")
+        await asyncio.sleep(0.2)
+    bad = [aid for aid in todo if s["ads"][aid].get("state") != "retiring"]
+    s["on"], s["queue"], s["wave_ads"] = False, [], []
+    msg = f"⛔️ Выключено {len(todo) - len(bad)} из {len(todo)} — удалятся сами через 10+ минут"
+    if bad:
+        msg += "\n⚠️ Не выключились: " + ", ".join("#" + x for x in bad[:15])
+    note(s, msg)
+    return msg
+
+
 def preset_bots(p: dict) -> list[str]:
     return [b["u"] for g in p.get("groups") or [] for b in g["bots"]]
 
@@ -680,14 +740,15 @@ async def tariff_texts(s: dict) -> str:
 async def retire(s: dict, cl, aid: str, why: str) -> None:
     """Выключить: остаток бюджета — обратно на аккаунт, пауза; удалить через 10+ минут."""
     a = s["ads"].get(aid)
-    if not a or a.get("state") != "live":
+    if not a or a.get("state") not in ("live", "parked"):
         return
     try:
         info = await cl.ad(int(aid))
         rest = float(info.get("remaining_budget") or 0)
         if rest > 0:
             await cl.ad_budget(int(aid), rest, False)
-        await cl.edit_ad(int(aid), is_paused=True)
+        if not info.get("is_paused"):
+            await cl.edit_ad(int(aid), is_paused=True)
     except Exception as e:  # noqa: BLE001
         note(s, f"⚠️ {a['name']}: не выключилось — {e}")
         return
@@ -1188,6 +1249,14 @@ async def loop(bot: Bot) -> None:
         try:
             for k in list((await ap.all_()).keys()):
                 s = await load(k)
+                if s and not s.get("on") and any(a.get("state") == "retiring" for a in s["ads"].values()) \
+                        and time.time() - s.get("_last_clean", 0) > 300:
+                    s["_last_clean"] = time.time()  # выключенный автопилот всё равно доудаляет выключенные объявления
+                    try:
+                        await cleanup(s, client(await prof(s["pid"])))
+                    except Exception:  # noqa: BLE001
+                        log.exception("чистка %s", k)
+                    await save(k, s)
                 if not s or not s.get("on"):
                     continue
                 full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5

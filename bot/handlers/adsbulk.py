@@ -125,6 +125,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     rows.append([("🤖 Автопилот: разведка → пачки", f"ap:v:{pid}:{k}", "primary")])
     if p.get("runs"):
         rows.append([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")])
+    rows.append([("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")])
     rows.append([("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ Пресеты", f"ads:pr:{pid}")])
     await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>" + "\n".join(lines) +
                "\n\n<i>Совет: дорогим ботам — высокий CPM, дешёвым — низкий. Один CPM на всех = реклама уйдёт "
@@ -180,6 +181,48 @@ async def check_bots(c: CallbackQuery):
     rep = (f"🔍 Проверка: не прошли {len(bad)}" + (":\n" + "\n".join(h(x) for x in bad[:30]) if bad else " — все боты в порядке ✅")
            + ("\n\n🔁 Заменил из резерва:\n" + "\n".join(h(x) for x in swapped) if swapped else ""))
     await _view(c, int(pid), k, note=rep)
+
+
+@router.callback_query(F.data.startswith("ads:pcl:"))
+async def clean_bd(c: CallbackQuery):
+    """Кампании «Ads · …» в Bedolaga без регистраций, у которых нет живого объявления, — удалить."""
+    from .. import adspilot as P
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    used = set()
+    for kk in (await ap.all_()):
+        st = await P.load(kk)
+        for a in (st or {}).get("ads", {}).values():
+            if a.get("state") in ("live", "retiring") and a.get("camp_id"):
+                used.add(a["camp_id"])
+        for r in (await ap.get(kk) or {}).get("runs") or []:
+            if r.get("ad_id") and r.get("camp_id"):
+                used.add(r["camp_id"])
+    bots = [b for b in await db.all_(db.Bedolaga) if b.web_api_token_enc]
+    found = []
+    for b in bots:
+        try:
+            for cid, cm in (await bd.campaigns(b)).items():
+                if str(cm.get("name", "")).startswith("Ads · ") and not cm.get("registrations_count") and cid not in used:
+                    found.append((b, cid, cm))
+        except bd.BdError as e:
+            return await c.answer(f"Bedolaga {b.name}: {e}"[:190], show_alert=True)
+    if len(parts) < 5:
+        if not found:
+            return await c.answer("Пустых кампаний нет ✅", show_alert=True)
+        names = "\n".join(f"• {h(cm['name'])} <code>{h(cm['start_parameter'])}</code>" for _, _, cm in found[:30])
+        return await show(c, f"🧹 <b>Пустые кампании в Bedolaga: {len(found)}</b>\nБез регистраций и без живого объявления "
+                             f"в Ads (остались от неудачных запусков):\n\n{names}",
+                          kb([("🗑 Удалить все", f"ads:pcl:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ads:pv:{pid}:{k}")]))
+    await c.answer("Удаляю…")
+    ok = 0
+    for b, cid, _ in found:
+        try:
+            await bd.delete_campaign(b, cid)
+            ok += 1
+        except bd.BdError:
+            pass
+    await _view(c, int(pid), k, note=f"🧹 Удалено пустых кампаний в Bedolaga: {ok} из {len(found)}")
 
 
 @router.callback_query(F.data.startswith("ads:pd:"))
@@ -282,6 +325,15 @@ async def launch_go(c: CallbackQuery, bot: Bot):
             pass
 
     b = await db.get(db.Bedolaga, int(L["bd"])) if L.get("bd") not in (None, "url") else None
+    need = (L.get("budget") or 0) * len(p["groups"])
+    if need:
+        try:
+            have = float((await cl.me()).get("remaining_budget") or 0)
+            if have < need:
+                return await step(f"⛔️ На аккаунте Ads свободно {have:g}, нужно {need:g}. Пополни аккаунт "
+                                  "или создай с бюджетом 0.")
+        except (AdsError, httpx.HTTPError):
+            pass
     uname = None
     if b:
         try:
@@ -336,8 +388,18 @@ async def launch_go(c: CallbackQuery, bot: Bot):
         try:
             ad = await cl.create_ad(**params)
         except (AdsError, httpx.HTTPError) as e:
-            await step(f"❌ {h(g['name'])}: Ads — {h(e)}" + (" (кампания в Bedolaga создана)" if camp_id else ""))
-            p.setdefault("runs", []).append({"group": g["name"], "ad_id": None, "camp_id": camp_id, "param": param})
+            await step(f"❌ {h(g['name'])}: Ads — {h(e)}")
+            if camp_id:  # не оставлять пустую кампанию в Bedolaga
+                try:
+                    await bd.delete_campaign(b, camp_id)
+                except bd.BdError:
+                    pass
+            if "WORDS_NOT_ALLOWED" in str(e):
+                await step("⛔️ Telegram Ads не пропускает слова в тексте — поменяй текст и запусти снова.")
+                break
+            if "BUDGET_NOT_ENOUGH" in str(e):
+                await step("⛔️ На аккаунте Ads не хватает денег — пополни или поставь бюджет 0.")
+                break
             continue
         p.setdefault("runs", []).append({"group": g["name"], "ad_id": ad["ad_id"], "camp_id": camp_id, "param": param,
                                          "cpm": cpm, "bots": bots})

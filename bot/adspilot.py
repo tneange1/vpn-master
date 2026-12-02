@@ -52,15 +52,15 @@ LABELS = {
 }
 CLS = {"cheap": "💚 дешёвые", "mid": "💛 средние", "exp": "❤️ дорогие"}
 
-TEXTS = [
-    "Быстрый VPN прямо в Telegram: подключение за минуту, без рекламы. Попробуй бесплатно — ключ придёт сразу.",
-    "YouTube, Instagram и игры без тормозов. Стабильный VPN: ключ приходит прямо в бота.",
-    "Надоели отваливающиеся VPN? Быстрые серверы, всё настраивается в боте за пару касаний.",
-    "VPN на все устройства: телефон, компьютер, телевизор. Пробный период — жми и подключайся.",
-    "Современные протоколы: VPN стабильно работает даже там, где другие отваливаются.",
-    "Пинг ниже, скорость выше: VPN для игр и стримов. Подключение в пару касаний.",
-    "Свой VPN в Telegram: выбери тариф, получи ключ и пользуйся. Оплата в рублях.",
-    "Без логов и лишних приложений: подключи VPN через бота и забудь про блокировки.",
+TEXTS = [  # спокойный тон, без «Telegram», превосходных степеней и восклицаний — так проходит модерация
+    "Быстрый VPN в боте: подключение за минуту, ключ приходит сразу после оплаты.",
+    "VPN для YouTube, соцсетей и игр. Стабильная скорость, настройка в пару касаний.",
+    "Устали от отключений VPN? Попробуйте наш сервис — всё настраивается прямо в боте.",
+    "VPN на телефон, компьютер и телевизор. Один ключ — подключение за минуту.",
+    "Современные протоколы и стабильные серверы. Подключите VPN через бота.",
+    "VPN с низким пингом для игр и стримов. Подключение занимает пару минут.",
+    "Выберите тариф, получите ключ и пользуйтесь VPN. Оплата картой в рублях.",
+    "Простой VPN без лишних приложений: ключ и инструкция приходят прямо в бот.",
 ]
 
 
@@ -159,13 +159,34 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     if not url:
         note(s, f"❌ {name}: нет ссылки (ни Bedolaga, ни своей)")
         return None
-    try:
-        ad = await cl.create_ad(title=name[:128], promote_url=url, cpm=round(cpm, 2), placement="bot_banner",
-                                target={"type": "bots", "bot_ids": ["@" + x for x in bots]}, text=_text(s, text_id),
-                                initial_budget=budget or None, is_paused=True if paused else None)
-    except Exception as e:  # noqa: BLE001
-        note(s, f"❌ {name}: Ads — {e}")
+    ad, err = None, None
+    for _ in range(4):
+        try:
+            ad = await cl.create_ad(title=name[:128], promote_url=url, cpm=round(cpm, 2), placement="bot_banner",
+                                    target={"type": "bots", "bot_ids": ["@" + x for x in bots]},
+                                    text=_text(s, text_id), initial_budget=budget or None,
+                                    is_paused=True if paused else None)
+            break
+        except Exception as e:  # noqa: BLE001
+            err = e
+            if "WORDS_NOT_ALLOWED" in str(e) or "TEXT" in str(e).upper() and "INVALID" in str(e).upper():
+                for t in s["texts"]:
+                    if t["id"] == text_id and t.get("on", True):
+                        t["on"] = False
+                        note(s, f"✍️ Текст №{text_id + 1} не пропускает Ads ({e}) — выключил его")
+                if not any(t.get("on", True) for t in s["texts"]):
+                    break
+                text_id = _next_text(s)
+                continue
+            break
+    if not ad:
+        note(s, f"❌ {name}: Ads — {err}")
         s["_fails"] = s.get("_fails", 0) + 1
+        if camp_id and b:  # не оставлять пустую кампанию в Bedolaga
+            try:
+                await bd.delete_campaign(b, camp_id)
+            except bd.BdError:
+                pass
         return None
     s["_fails"] = 0
     aid = str(ad["ad_id"])
@@ -182,6 +203,18 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
         b = await db.get(db.Bedolaga, s["bd"])
         uname = await bd.bot_username(b)
     s["uname"] = uname
+    need = cfg(s, "scout_budget") * len(bots)
+    if need > 0:
+        try:
+            me = await cl.me()
+            have = float(me.get("remaining_budget") or 0)
+        except Exception:  # noqa: BLE001
+            have = None
+        if have is not None and have < need:
+            note(s, f"⛔️ На аккаунте Ads свободно {have:g}, а на разведку нужно {need:g} "
+                    f"({len(bots)} × {cfg(s, 'scout_budget'):g}). Пополни аккаунт или поставь бюджет 0 — "
+                    "тогда объявления создадутся без денег, пополнишь потом.")
+            return []
     made = []
     for x in bots:
         if len(live(s, "scout")) >= cfg(s, "max_scout"):

@@ -25,6 +25,8 @@ async def _via_ssh(b: db.Bedolaga, method: str, path: str, body: dict | None):
     cmd = (f"docker exec {shlex.quote(ct)} python -c {shlex.quote(py)} {shlex.quote(path)} {method} "
            f"{shlex.quote(json.dumps(body) if body else '')} {shlex.quote(crypto.dec(b.web_api_token_enc))}")
     code, out = await ssh.run(s, cmd, timeout=60)
+    if code == 0 and not out.strip():
+        return {}  # 204 No Content
     try:
         d = json.loads(out.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -42,6 +44,8 @@ async def call(b: db.Bedolaga, method: str, path: str, body: dict | None = None)
             async with httpx.AsyncClient(timeout=20) as c:
                 r = await c.request(method, f"https://{b.hooks_domain}{path}", json=body,
                                     headers={"X-API-Key": crypto.dec(b.web_api_token_enc)})
+            if r.status_code == 204:
+                return {}
             if r.status_code < 500 and r.headers.get("content-type", "").startswith("application/json"):
                 if r.status_code >= 400:
                     raise BdError(f"HTTP {r.status_code}: {r.text[:200]}")
@@ -90,6 +94,14 @@ async def _create_inside(b: db.Bedolaga, name: str, param: str) -> dict:
         except ValueError:
             continue
     raise BdError("не создал кампанию в Bedolaga: " + out.strip()[-200:])
+
+
+async def delete_campaign(b: db.Bedolaga, cid: int) -> None:
+    try:
+        await call(b, "DELETE", f"/campaigns/{int(cid)}")
+    except BdError as e:
+        if "404" not in str(e):
+            raise
 
 
 async def campaigns(b: db.Bedolaga) -> dict[int, dict]:

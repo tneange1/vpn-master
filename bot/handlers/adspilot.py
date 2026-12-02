@@ -90,7 +90,8 @@ async def go(c: CallbackQuery, state: FSMContext):
     Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждого бота своя метка, чтобы видеть регистрации:", "choice",
           choices=_bd_choices),
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
-    Field("budget", "Бюджет разведки на <b>каждого</b> бота (маленький, например <code>1</code>):", "num"),
+    Field("budget", "Бюджет разведки на <b>каждого</b> бота (маленький, например <code>1</code>; "
+                    "<code>0</code> — создать без денег, пополнишь потом):", "num"),
     Field("cpm", "CPM разведки для ботов, у группы которых в пресете нет своего (например <code>1</code>):", "num",
           optional=True, default=1),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
@@ -101,6 +102,16 @@ async def start_done(event, values, ctx):
     bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
     cur = await _cur(pid)
     total = float(values["budget"]) * len(bots)
+    try:
+        have = float((await client(await prof(pid)).me()).get("remaining_budget") or 0)
+    except Exception:  # noqa: BLE001
+        have = None
+    if have is not None and total > have:
+        return await say(event, f"⛔️ На аккаунте Ads свободно <b>{money(have, cur)}</b>, а разведке нужно "
+                                f"<b>{money(total, cur)}</b> ({len(bots)} × {money(values['budget'], cur)}).\n\n"
+                                "Пополни аккаунт в ads.telegram.org или запусти с бюджетом <code>0</code> — объявления "
+                                "создадутся без денег, на модерацию уйдут, когда положишь бюджет.",
+                         kb([("🔁 Заново", f"ap:go:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
     await state_put(event.from_user.id, {"pid": pid, "k": k, "values": values, "bots": bots})
     await show(event, f"🔬 <b>Разведка: {len(bots)} объявлений</b>\n\n"
                       f"Бюджет: {money(values['budget'], cur)} × {len(bots)} = <b>{money(total, cur)}</b> с баланса аккаунта.\n"

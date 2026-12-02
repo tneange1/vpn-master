@@ -1,0 +1,346 @@
+"""📦 Пресеты таргета Telegram Ads: загрузить список @ботов (xlsx/json/текст) → бот сам создаёт
+кампании по 10 ботов с CPM своей группы и на каждую — кампанию в Bedolaga (start-параметр) для отслеживания."""
+import asyncio
+import json
+import re
+import secrets
+
+import httpx
+from aiogram import Bot, F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
+
+from .. import adpresets as ap
+from .. import bedolaga_api as bd
+from .. import db
+from ..forms import Field, form, start_form
+from ..tgads import AdsError, money
+from ..ui import Card, h, kb, say, show
+from .ads import client, prof
+
+router = Router(name="adsbulk")
+
+
+class Up(StatesGroup):
+    file = State()
+
+
+def _mau(g) -> str:
+    v = [b["mau"] for b in g["bots"] if b.get("mau")]
+    if not v:
+        return ""
+    k = lambda x: f"{x / 1000:.0f}k"  # noqa: E731
+    return f" · {k(min(v))}–{k(max(v))}"
+
+
+# ------------------------------------------------------------------ список
+@router.callback_query(F.data.regexp(r"^ads:pr:\d+$"))
+async def presets(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    pid = int(c.data.split(":")[2])
+    allp = await ap.all_()
+    rows = [[(f"📦 {p['name']} · {len(p['groups'])} кампаний" + (" · 🚀" if p.get("runs") else ""), f"ads:pv:{pid}:{k}")]
+            for k, p in allp.items()]
+    rows += [[("📥 Загрузить пресет", f"ads:pu:{pid}", "success"), ("📄 Пример JSON", f"ads:px:{pid}")],
+             [("⬅️ К профилю", f"ads:p:{pid}")]]
+    await show(c, "📦 <b>Пресеты таргета</b>\n\nСписок @ботов → бот сам режет его на кампании по 10 штук, у каждой свой "
+                  "CPM (по группе: дешёвые / средние / дорогие) и своя ссылка с меткой Bedolaga — видно, какая "
+                  "десятка ботов приводит людей.\n\nФорматы: <b>xlsx</b> (колонки «Юзернейм», «Группа», «Подгруппа», "
+                  "«MAU», можно «CPM»; лист «Резерв» — запасные боты), <b>json</b> или просто текст с @ботами.",
+               kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:px:"))
+async def example(c: CallbackQuery):
+    await c.answer()
+    data = json.dumps(ap.EXAMPLE_JSON, ensure_ascii=False, indent=2).encode()
+    await c.message.answer_document(BufferedInputFile(data, "preset-example.json"),
+                                    caption="📄 Пример пресета. tier — группа (у неё один CPM), name — кампания, "
+                                            "в кампании до 10 ботов; больше — разрежу сам.")
+
+
+@router.callback_query(F.data.startswith("ads:pu:"))
+async def upload(c: CallbackQuery, state: FSMContext):
+    pid = int(c.data.split(":")[2])
+    await state.set_state(Up.file)
+    await state.update_data(pid=pid)
+    await show(c, "📥 Пришли файл пресета (<b>.xlsx</b> или <b>.json</b>) — или просто список @ботов сообщением.",
+               kb([("✖️ Отмена", f"ads:pr:{pid}")]))
+
+
+@router.message(Up.file)
+async def upload_got(m: Message, state: FSMContext, bot: Bot):
+    pid = (await state.get_data())["pid"]
+    await state.clear()
+    try:
+        if m.document:
+            if (m.document.file_size or 0) > 5 * 1024 * 1024:
+                raise ValueError("файл больше 5 МБ")
+            data = (await bot.download(m.document)).read()
+            preset = ap.parse(data, m.document.file_name or "preset")
+        else:
+            preset = ap.parse_text(m.text or "", "Пресет")
+    except Exception as e:  # noqa: BLE001
+        return await say(m, f"❌ Не разобрал пресет: <code>{h(e)}</code>", kb([("🔁 Ещё раз", f"ads:pu:{pid}")]))
+    k = await ap.new_id()
+    await ap.save(k, preset)
+    await _view(m, pid, k, note=f"✅ Загружен: {sum(len(g['bots']) for g in preset['groups'])} ботов → "
+                                 f"{len(preset['groups'])} кампаний" + (f", в резерве {len(preset['reserve'])}" if preset["reserve"] else ""))
+
+
+# ------------------------------------------------------------------ карточка пресета
+@router.callback_query(F.data.startswith("ads:pv:"))
+async def view(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    await _view(c, int(pid), k)
+
+
+async def _cur(pid: int) -> str | None:
+    try:
+        return (await client(await prof(pid)).me()).get("currency")
+    except (AdsError, httpx.HTTPError):
+        return None
+
+
+async def _view(event, pid: int, k: str, note: str | None = None):
+    p = await ap.get(k)
+    if not p:
+        return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
+    cur = await _cur(pid)
+    lines = []
+    for tier, cpm in p["tiers"].items():
+        gs = [g for g in p["groups"] if g["tier"] == tier]
+        lines.append(f"\n<b>{h(tier)}</b> — CPM {money(cpm, cur) if cpm else '❗️не задан'}")
+        lines += [f"  • {h(g['name'])}: {len(g['bots'])} ботов{_mau(g)}" for g in gs]
+    if p.get("reserve"):
+        lines.append(f"\n🧰 Резерв: {len(p['reserve'])} ботов — подставлю вместо тех, кого Ads не примет")
+    if p.get("runs"):
+        lines.append(f"\n🚀 Запущено кампаний: {len(p['runs'])}")
+    tiers = list(p["tiers"])
+    rows = [[(f"💰 {t[:28]}: {money(p['tiers'][t], cur) if p['tiers'][t] else 'задать CPM'}", f"ads:pc:{pid}:{k}:{n}")]
+            for n, t in enumerate(tiers)]
+    rows.append([("🚀 Создать кампании", f"ads:pl:{pid}:{k}", "success")])
+    if p.get("runs"):
+        rows.append([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")])
+    rows.append([("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ Пресеты", f"ads:pr:{pid}")])
+    await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>" + "\n".join(lines) +
+               "\n\n<i>Совет: дорогим ботам — высокий CPM, дешёвым — низкий. Один CPM на всех = реклама уйдёт "
+               "только в дешёвые боты (низкий) или сольёт бюджет на мелких (высокий).</i>", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:pd:"))
+async def delete(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    await ap.remove(k)
+    await c.answer("Удалён (объявления в Ads и кампании в Bedolaga остались)", show_alert=True)
+    await show(c, "🗑 Пресет удалён.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
+
+
+@router.callback_query(F.data.startswith("ads:pc:"))
+async def tier_cpm(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k, n = c.data.split(":")
+    p = await ap.get(k)
+    tier = list(p["tiers"])[int(n)]
+    await start_form(c, state, "adsb_cpm", ctx={"pid": int(pid), "k": k, "tier": tier})
+
+
+@form("adsb_cpm", "💰 CPM группы", [Field("cpm", "CPM (цена за 1000 показов в валюте аккаунта) для всей группы, "
+                                             "например <code>1</code> для дешёвых или <code>10</code> для дорогих:", "num")])
+async def tier_cpm_done(event, values, ctx):
+    p = await ap.get(ctx["k"])
+    p["tiers"][ctx["tier"]] = float(values["cpm"])
+    await ap.save(ctx["k"], p)
+    await _view(event, ctx["pid"], ctx["k"], note=f"✅ CPM «{h(ctx['tier'])}»: {values['cpm']}")
+
+
+# ------------------------------------------------------------------ запуск
+async def _bd_choices(values, ctx):
+    out = [(f"🤖 {b.name}", str(b.id)) for b in await db.all_(db.Bedolaga) if b.web_api_token_enc]
+    return out + [("🔗 Своя ссылка (без отслеживания)", "url")]
+
+
+@router.callback_query(F.data.startswith("ads:pl:"))
+async def launch(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    p = await ap.get(k)
+    miss = [t for t, v in p["tiers"].items() if not v]
+    if miss:
+        return await c.answer("Сначала задай CPM для: " + ", ".join(miss)[:150], show_alert=True)
+    await start_form(c, state, "adsb_launch", ctx={"pid": int(pid), "k": k})
+
+
+@form("adsb_launch", "🚀 Кампании из пресета", [
+    Field("text", "Текст объявления — до 160 символов (одинаковый во всех кампаниях):", "raw"),
+    Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждую кампанию создам там свою кампанию "
+                "(ссылка <code>?start=…</code>), чтобы видеть регистрации:", "choice", choices=_bd_choices),
+    Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
+    Field("budget", "Сколько положить на <b>каждую</b> кампанию с баланса (0 — не класть, пополнишь сам):", "num",
+          optional=True, default=0),
+    Field("daily", "Лимит трат в день на кампанию (0 — без лимита):", "num", optional=True, default=0),
+    Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе", "pause")]),
+])
+async def launch_done(event, values, ctx):
+    pid, k = ctx["pid"], ctx["k"]
+    p = await ap.get(k)
+    text = (values.get("text") or "").strip()
+    if not 1 <= len(text) <= 160:
+        return await say(event, f"❌ Текст: {len(text)} символов, нужно 1–160.", kb([("🔁 Заново", f"ads:pl:{pid}:{k}")]))
+    p["launch"] = {"text": text, "bd": values["bd"], "url": (values.get("url") or "").strip(),
+                   "budget": float(values.get("budget") or 0), "daily": float(values.get("daily") or 0),
+                   "paused": values.get("start") == "pause"}
+    await ap.save(k, p)
+    cur = await _cur(pid)
+    L = p["launch"]
+    b = await db.get(db.Bedolaga, int(L["bd"])) if L["bd"] != "url" else None
+    total = L["budget"] * len(p["groups"])
+    card = Card(f"🚀 {p['name']}", [
+        ("Кампаний в Ads", f"{len(p['groups'])} (по ≤10 ботов)"),
+        ("CPM", ", ".join(f"{t.split('—')[-1].strip()[:18]}: {money(v, cur)}" for t, v in p["tiers"].items())),
+        ("Ссылка", f"бот {b.name}: своя метка на каждую кампанию" if b else L["url"]),
+        ("Бюджет", f"{money(L['budget'], cur)} × {len(p['groups'])} = {money(total, cur)}" if L["budget"] else "не кладу"),
+        ("Лимит в день", money(L["daily"], cur) if L["daily"] else "нет"),
+        ("Запуск", "⏸ на паузе" if L["paused"] else "▶️ сразу после модерации"),
+    ], note=f"Текст: {text}\nБотов, которых Ads не принимает, заменю из резерва или уберу.")
+    await show(event, "", kb([("✅ Создать всё", f"ads:pgo:{pid}:{k}", "success")], [("✖️ Отмена", f"ads:pv:{pid}:{k}")]),
+               card=card)
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", s.lower())[:8] or "g"
+
+
+@router.callback_query(F.data.startswith("ads:pgo:"))
+async def launch_go(c: CallbackQuery, bot: Bot):
+    _, _, pid, k = c.data.split(":")
+    pid = int(pid)
+    pr, p = await prof(pid), await ap.get(k)
+    L = p.get("launch") or {}
+    cl = client(pr)
+    await c.answer("Создаю…")
+    msg = await c.message.answer("⏳ Проверяю ботов в Telegram Ads…")
+    log: list[str] = []
+
+    async def step(line: str):
+        log.append(line)
+        try:
+            await msg.edit_text("🚀 <b>Создаю кампании</b>\n" + "\n".join(log[-25:]))
+        except Exception:  # noqa: BLE001
+            pass
+
+    b = await db.get(db.Bedolaga, int(L["bd"])) if L.get("bd") not in (None, "url") else None
+    uname = None
+    if b:
+        try:
+            uname = await bd.bot_username(b)
+        except bd.BdError as e:
+            return await step(f"❌ Bedolaga: {h(e)}")
+    ok_cache: dict[str, bool] = {}
+
+    async def accepted(u: str) -> bool:
+        if u not in ok_cache:
+            try:
+                await cl.bot("@" + u)
+                ok_cache[u] = True
+            except AdsError:
+                ok_cache[u] = False
+            await asyncio.sleep(0.2)
+        return ok_cache[u]
+
+    reserve = [r["u"] for r in p.get("reserve") or []]
+    done_groups = {r["group"] for r in p.get("runs") or [] if r.get("ad_id")}
+    tag = secrets.token_hex(2)
+    for gi, g in enumerate(p["groups"]):
+        if g["name"] in done_groups:
+            await step(f"⏭ {h(g['name'])}: уже создана")
+            continue
+        bots, dropped = [], []
+        for x in g["bots"]:
+            (bots if await accepted(x["u"]) else dropped).append(x["u"])
+        while dropped and len(bots) < len(g["bots"]) and reserve:
+            r = reserve.pop(0)
+            if await accepted(r):
+                bots.append(r)
+        if not bots:
+            await step(f"❌ {h(g['name'])}: ни один бот не принят Ads")
+            continue
+        cpm = p["tiers"].get(g["tier"])
+        param, camp_id = None, None
+        url = L.get("url")
+        if b:
+            param = f"ads_{k}_{_slug(g['name'])}_{tag}{gi}"
+            try:
+                camp = await bd.create_campaign(b, f"Ads · {p['name']} · {g['name']}", param)
+                camp_id = camp.get("id")
+            except bd.BdError as e:
+                await step(f"❌ {h(g['name'])}: кампания Bedolaga — {h(e)}")
+                continue
+            url = f"https://t.me/{uname}?start={param}"
+        params = {"title": f"{p['name'][:80]} · {g['name']}"[:128], "promote_url": url, "cpm": cpm,
+                  "placement": "bot_banner", "target": {"type": "bots", "bot_ids": ["@" + x for x in bots]},
+                  "text": L["text"], "initial_budget": L.get("budget") or None,
+                  "daily_budget_limit": L.get("daily") or None, "is_paused": True if L.get("paused") else None}
+        try:
+            ad = await cl.create_ad(**params)
+        except (AdsError, httpx.HTTPError) as e:
+            await step(f"❌ {h(g['name'])}: Ads — {h(e)}" + (" (кампания в Bedolaga создана)" if camp_id else ""))
+            p.setdefault("runs", []).append({"group": g["name"], "ad_id": None, "camp_id": camp_id, "param": param})
+            continue
+        p.setdefault("runs", []).append({"group": g["name"], "ad_id": ad["ad_id"], "camp_id": camp_id, "param": param,
+                                         "cpm": cpm, "bots": bots})
+        await ap.save(k, p)
+        await step(f"✅ {h(g['name'])}: {len(bots)} ботов, CPM {cpm}" +
+                   (f", убрал {', '.join('@' + d for d in dropped)}" if dropped else ""))
+    p["reserve"] = [r for r in p.get("reserve") or [] if r["u"] in reserve]
+    await ap.save(k, p)
+    await step("\nГотово. Модерация начнётся сама, если на объявлении есть бюджет.")
+    await msg.edit_reply_markup(reply_markup=kb([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")],
+                                                [("📦 К пресету", f"ads:pv:{pid}:{k}")]))
+
+
+# ------------------------------------------------------------------ результаты
+@router.callback_query(F.data.startswith("ads:prs:"))
+async def results(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    pid = int(pid)
+    pr, p = await prof(pid), await ap.get(k)
+    cl = client(pr)
+    await c.answer("Собираю…")
+    L = p.get("launch") or {}
+    regs: dict = {}
+    b = await db.get(db.Bedolaga, int(L["bd"])) if L.get("bd") not in (None, "url") else None
+    berr = ""
+    if b:
+        try:
+            regs = await bd.campaigns(b)
+        except bd.BdError as e:
+            berr = f"\n⚠️ Bedolaga: {h(e)}"
+    lines, cur = [], None
+    tot = {"spent": 0.0, "views": 0, "clicks": 0, "regs": 0}
+    btns = []
+    for r in p.get("runs") or []:
+        if not r.get("ad_id"):
+            continue
+        try:
+            a = await cl.ad(r["ad_id"])
+        except (AdsError, httpx.HTTPError):
+            lines.append(f"• {h(r['group'])}: объявление не найдено")
+            continue
+        cur = a.get("currency")
+        spent, views, clicks = float(a.get("spent_budget") or 0), a.get("views") or 0, a.get("clicks") or 0
+        n = (regs.get(r.get("camp_id")) or {}).get("registrations_count")
+        tot["spent"] += spent
+        tot["views"] += views
+        tot["clicks"] += clicks
+        tot["regs"] += n or 0
+        per = f" · {money(spent / n, cur)}/рег" if n else ""
+        lines.append(f"• <b>{h(r['group'])}</b> (CPM {r.get('cpm')}): 👁 {views} · 👆 {clicks} · 💸 {money(spent, cur)}"
+                     + (f" · 👤 {n}{per}" if n is not None else ""))
+        btns.append((f"📢 {r['group']}", f"ads:a:{pid}:{r['ad_id']}"))
+    head = (f"📊 <b>{h(p['name'])}</b>\nВсего: 👁 {tot['views']} · 👆 {tot['clicks']} · 💸 {money(tot['spent'], cur)}"
+            + (f" · 👤 {tot['regs']} регистраций · {money(tot['spent'] / tot['regs'], cur)}/рег" if tot["regs"] else ""))
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows += [[("🔄 Обновить", f"ads:prs:{pid}:{k}"), ("📦 К пресету", f"ads:pv:{pid}:{k}")]]
+    await show(c, head + berr + "\n\n" + ("\n".join(lines) or "Кампаний ещё нет.") +
+               "\n\n<i>👤 — пришли в бота по метке кампании (Bedolaga). Дорогая регистрация — снижай CPM или выключай "
+               "эту десятку; дешёвая — поднимай CPM, чтобы забрать больше показов.</i>", kb(*rows))

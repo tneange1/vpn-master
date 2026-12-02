@@ -634,6 +634,81 @@ def _has_hy2(v):
     return v.get("profile") in ("new:hy2", "new:both")
 
 
+def _custom(v) -> bool:
+    return v.get("slot") == "custom"
+
+
+def _slot(v) -> dict:
+    """auto:ct:node_port:ss_port:tcp_port:udp_port → предложенные ботом свободные значения."""
+    parts = str(v.get("slot") or "").split(":")
+    if parts[0] != "auto" or len(parts) < 6:
+        return {}
+    return {"ct": parts[1], "node_port": int(parts[2]), "ss_port": int(parts[3]),
+            "reality_port": int(parts[4]), "hy2_port": int(parts[5])}
+
+
+async def _probe_target(values) -> dict | None:
+    """Что уже стоит на сервере из формы: ноды (любой панели) и занятые порты."""
+    sv = values.get("server")
+    if sv in (None, "none"):
+        return None
+    if sv == "new":
+        if values.get("s_auth") == "pass":
+            srv = db.Server(name="probe", host=values["s_host"], port=values.get("s_port") or 22,
+                            username=values.get("s_user") or "root", auth="password",
+                            password_enc=crypto.enc(values["s_pass"]))
+        elif values.get("s_auth") == "key":
+            srv = db.Server(name="probe", host=values["s_host"], port=values.get("s_port") or 22,
+                            username=values.get("s_user") or "root", auth="key", key_id=values["s_key"])
+        else:
+            return None
+    else:
+        srv = await db.get(db.Server, sv)
+    if not srv:
+        return None
+    from .. import ssh
+    from ..runner import MARK_RE
+    try:
+        _, out = await ssh.run(srv, scripts.NODE_PROBE, timeout=40)
+    except Exception:  # noqa: BLE001
+        return None
+    marks = MARK_RE.findall(out)
+    used = lambda k: {int(x) for x in (dict(marks).get(k) or "").split(",") if x.isdigit()}  # noqa: E731
+    nodes = [dict(zip(("ct", "port", "dir", "state"), v.split("|"))) for k, v in marks if k == "NODE"]
+    dirs = [d for d in (dict(marks).get("DIRS") or "").split(",") if d]
+    return {"nodes": nodes, "tcp": used("TCP"), "udp": used("UDP"), "dirs": dirs, "server_id": srv.id}
+
+
+def _free(start: int, busy: set) -> int:
+    p = start
+    while p in busy:
+        p += 1
+    return p
+
+
+async def node_slot_choices(values, ctx):
+    pr = await _probe_target(values)
+    bot_specs = await _specs_on(pr["server_id"]) if pr and pr.get("server_id") else []
+    taken_ct = {n["ct"] for n in (pr or {}).get("nodes", [])} | {s.ct for _, s in bot_specs} | \
+        {d.rsplit("/", 1)[-1] for d in (pr or {}).get("dirs", [])}
+    if not taken_ct:
+        return [("📦 remnanode — по мануалу (/opt/remnanode, NODE_PORT 2222)", "auto:remnanode:2222:8443:443:443"),
+                ("✍️ Своё имя и порты", "custom")]
+    tcp = set((pr or {}).get("tcp", set())) | {x for _, s in bot_specs for x in (s.node_port, s.ss_port, s.reality_port) if x}
+    udp = set((pr or {}).get("udp", set())) | {s.hy2_port for _, s in bot_specs if s.hy2_port}
+    i = 2
+    while f"remnanode{i}" in taken_ct:
+        i += 1
+    ct = f"remnanode{i}"
+    npn = _free(2223, tcp)
+    ssp = _free(8444, tcp | {npn})
+    rp = _free(2443, tcp | {npn, ssp})
+    hp = _free(rp, udp)
+    have = ", ".join(n["ct"] for n in (pr or {}).get("nodes", [])) or ", ".join(sorted(taken_ct))
+    return [(f"➕ {ct} рядом с {have} · /opt/{ct} · порт {npn}", f"auto:{ct}:{npn}:{ssp}:{rp}:{hp}"),
+            ("✍️ Своё имя и порты", "custom")]
+
+
 async def spec_of(n: db.Node) -> scripts.NodeSpec:
     """Параметры ноды на сервере (контейнер, порты, сертификат). Старые ноды — значения по умолчанию."""
     raw = await db.setting(f"nodespec:{n.id}")
@@ -651,12 +726,13 @@ async def _specs_on(server_id: int) -> list[tuple[db.Node, scripts.NodeSpec]]:
     Field("panel", "🖥 В какую панель добавить ноду?", "choice", choices=panel_pick),
 ] + SERVER_FIELDS + [
     Field("name", "Имя ноды в панели, например <code>DE-1</code>:"),
-    Field("ct", "Имя контейнера ноды на сервере. Первая нода — <code>remnanode</code> (по мануалу, /opt/remnanode). "
-                "Вторая и следующие на <b>том же</b> сервере — своё имя, например <code>remnanode2</code>:",
-          "slug", optional=True, default="remnanode"),
-    Field("node_port", "Порт remnanode (<code>NODE_PORT</code>, связь панели с нодой). "
-                       "Для второй ноды на сервере — другой, например <code>2223</code>:", "port",
-          optional=True, default=2222),
+    Field("slot", "📦 <b>Куда ставить ноду на этом сервере?</b>\nБот посмотрел сервер: если там уже есть нода "
+                  "(даже от другой панели), новая встанет рядом — в свою папку, свой контейнер и свои порты, "
+                  "старую не трогаю.", "choice", choices=node_slot_choices),
+    Field("ct", "Имя контейнера (и папки /opt/имя) для ноды, например <code>remnanode2</code>:", "slug",
+          when=lambda v: v.get("slot") == "custom"),
+    Field("node_port", "Порт remnanode (<code>NODE_PORT</code>, связь панели с нодой), например <code>2223</code>:",
+          "port", when=lambda v: v.get("slot") == "custom"),
     Field("profile", "Профиль конфигурации:", "choice", choices=profile_choices),
     Field("selfsteal", "Поставить self-steal (certbot + Nginx)?", "choice",
           choices=[("✅ Да", True), ("Нет", False)], when=lambda v: str(v.get("profile", "")).startswith("p:")),
@@ -664,12 +740,12 @@ async def _specs_on(server_id: int) -> list[tuple[db.Node, scripts.NodeSpec]]:
                      "Например: <code>de.example.com</code>\nA-запись → IP ноды, порт 80 должен быть свободен.",
           "domains", when=_needs_domains),
     Field("ss_port", "Локальный порт Nginx self-steal (127.0.0.1). Для второй ноды — другой, например <code>8444</code>:",
-          "port", optional=True, default=8443, when=_needs_domains),
+          "port", optional=True, default=8443, when=lambda v: _custom(v) and _needs_domains(v)),
     Field("reality_port", "TCP-порт VLESS Reality. Две ноды на одном IP не могут оба занять 443 — "
                           "для второй укажи другой, например <code>2443</code> (не равный порту self-steal):",
-          "port", optional=True, default=443, when=_has_reality),
+          "port", optional=True, default=443, when=lambda v: _custom(v) and _has_reality(v)),
     Field("hy2_port", "UDP-порт Hysteria2 (для второй ноды на этом IP — другой):", "port",
-          optional=True, default=443, when=_has_hy2),
+          optional=True, default=443, when=lambda v: _custom(v) and _has_hy2(v)),
     Field("email", "E-mail для Let's Encrypt:", optional=True, default="", when=_needs_domains),
     Field("bbr", "Hysteria2: BBR (<code>finalmask</code>)? Нужна свежая версия ноды.", "choice",
           choices=[("✅ Да, BBR", True), ("Нет", False)], when=_has_hy2),
@@ -689,12 +765,28 @@ async def node_add_done(event, values, ctx):
     name = values["name"]
     domains = [d for d in (values.get("domains") or "").split(",") if d]
     prof_val = values["profile"]
+    auto = _slot(values)
+    if auto:
+        values = {**values, **auto}
     spec = scripts.NodeSpec(
         ct=values.get("ct") or "remnanode", node_port=int(values.get("node_port") or 2222),
         ss_port=int(values.get("ss_port") or 8443), domains=domains,
         selfsteal=_is_new(values) or bool(values.get("selfsteal")),
         reality_port=int(values.get("reality_port") or 443) if _has_reality(values) or not _is_new(values) else None,
         hy2_port=int(values.get("hy2_port") or 443) if _has_hy2(values) else None)
+    if spec.ct != "remnanode" and prof_val.startswith("p:"):
+        try:
+            async with for_panel(p) as rw:
+                ports = {i.get("port") for i in (await rw.profile(prof_val[2:])).get("inbounds") or []}
+            pr = await _probe_target({"server": server.id})
+            busy = (pr or {}).get("tcp", set()) - {spec.node_port}
+            if ports & busy:
+                return await say(event, "❌ В выбранном профиле инбаунды на портах " + ", ".join(map(str, sorted(ports & busy)))
+                                 + " — на этом сервере они уже заняты другой нодой. Для второй ноды выбери "
+                                   "«✨ Новый» профиль (бот сам поставит свободные порты) или профиль с другими портами.",
+                                 kb([("🔁 Заново", f"pn:addnode:{p.id}")]))
+        except RwError:
+            pass
     # конфликты с другими нодами этого сервера (по данным бота)
     clash = []
     for n2, s2 in await _specs_on(server.id):

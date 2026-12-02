@@ -1,6 +1,7 @@
 """🧩 Модификации → 💾 Backup-Restore (distillium/remnawave-backup-restore), без терминала.
 Бот ставит их скрипт, сам пишет config.env (токен бота, chat id, топик, папка панели, срок хранения) и cron.
 Восстановление и полное меню rw-backup — во встроенном терминале (у них это интерактивно)."""
+import dataclasses
 import json
 
 from aiogram import Bot, F, Router
@@ -133,6 +134,7 @@ async def br_view(c: CallbackQuery, state: FSMContext):
         [("🤖 Бот и чат", f"br:cfg:{i}:tg"), ("🗓 Срок хранения", f"br:keep:{i}")],
         [("♻️ Восстановить (терминал)", f"br:rs:{i}"), ("📋 Меню rw-backup", f"br:menu:{i}")],
         [("⬆️ Обновить скрипт", f"br:upd:{i}"), ("🗑 Удалить", f"br:del:{i}", "danger")],
+        [("🚚 Переезд панели через Backup-Restore", f"br:mv:{i}", "primary")],
         [("⬅️ К панели", f"pn:v:{i}")]), card=Card(f"💾 Backup-Restore · {p.name}", rows, note=note))
 
 
@@ -278,3 +280,150 @@ async def br_delete(c: CallbackQuery, bot: Bot):
     if r.ok and m:
         await db.delete(m)
     await say(c, "✅ Удалён." if r.ok else "❌ Ошибка — лог выше.", kb([("🖥 К панели", f"pn:v:{p.id}")]))
+
+
+# ------------------------------------------------------------------ 🚚 переезд панели через Backup-Restore
+# Их скрипт делает бэкап на старом сервере → архив сохраняется в боте → заливается на новый сервер →
+# там ставится их скрипт с тем же config.env и cron → их же restore (на вопросы отвечает бот).
+# Дальше — общий хвост переезда vpn-master: DNS, прокси/сертификаты, ноды, остановка старой.
+from .servers import SERVER_FIELDS, ensure_server  # noqa: E402
+
+
+def _store(pid: int):
+    from ..config import DATA_DIR
+    d = DATA_DIR / "br-moves" / str(pid)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@router.callback_query(F.data.regexp(r"^br:mv:\d+$"))
+async def br_move(c: CallbackQuery, state: FSMContext):
+    p = await db.get(db.Panel, c.data.split(":")[2])
+    if not await panel_mod(p.id):
+        return await c.answer("Backup-Restore не установлен на сервере панели", show_alert=True)
+    await start_form(c, state, "brm_target", ctx={"pid": p.id})
+
+
+@form("brm_target", "🚚 Переезд через Backup-Restore", [dataclasses.replace(
+    SERVER_FIELDS[0], prompt="🖥 <b>На какой сервер переносим панель?</b> Выбери из списка или добавь новый:")]
+    + SERVER_FIELDS[1:])
+async def brm_target_done(event, values, ctx):
+    p = await db.get(db.Panel, ctx["pid"])
+    try:
+        new = await ensure_server(event, values)
+    except RuntimeError as e:
+        return await say(event, f"❌ {h(e)}", kb([("⬅️ Backup-Restore", f"br:v:{p.id}")]))
+    old = await db.get(db.Server, p.server_id)
+    if not new or new.id == old.id:
+        return await say(event, "Нужен другой сервер с SSH.", kb([("⬅️ Backup-Restore", f"br:v:{p.id}")]))
+    await say(event, f"🚚 <b>Переезд {h(p.name)} через Backup-Restore</b>: {h(old.name)} → <b>{h(new.name)}</b> ({h(new.host)})\n\n"
+                     "1. На старом сервере: бэкенд панели остановлю, <code>rw-backup backup</code> — архив придёт и в их бота.\n"
+                     "2. Архив сохраню у себя (в боте) и залью на новый сервер.\n"
+                     "3. На новом: Docker, их скрипт с тем же config.env и cron, <code>rw-backup restore</code> — "
+                     "на вопросы скрипта отвечу сам (локальный файл → этот архив → панель: всё).\n"
+                     "4. DNS, прокси и сертификаты, ноды пускают новый IP.\n"
+                     "5. Старую панель выключу только по кнопке, есть отмена.\n\n"
+                     "В архиве — то, что кладёт их скрипт: база (пользователи, подписки, профили, ноды, хосты, сквады, "
+                     "настройки) и папка панели. Link Extractor переедет отдельно, данными из его папки.",
+              kb([("🚚 Начать", f"br:mvgo:{p.id}:{new.id}", "success")], [("✖️ Отмена", f"br:v:{p.id}")]))
+
+
+@router.callback_query(F.data.startswith("br:mvgo:"))
+async def br_move_go(c: CallbackQuery, bot: Bot):
+    from ..panelscripts import PANEL_UNFREEZE
+    from .pbak import after_restore
+    _, _, pid, sid = c.data.split(":")
+    p, new = await db.get(db.Panel, pid), await db.get(db.Server, sid)
+    old = await db.get(db.Server, p.server_id)
+    chat = c.message.chat.id
+    await c.answer("Поехали 🚚")
+
+    async def fail(text):
+        await run_task(bot, chat, old, "Возвращаю старую панель", PANEL_UNFREEZE)
+        await say(c, f"❌ {text} Старая панель снова работает.",
+                  kb([("🔁 Ещё раз", f"br:mv:{p.id}"), ("⬅️ Backup-Restore", f"br:v:{p.id}")]))
+
+    r = await run_task(bot, chat, old, "Backup-Restore: бэкап для переезда", brscripts.backup_for_move(), timeout=3900)
+    if not r.ok or not r.marks.get("BR_FILE"):
+        return await fail("Бэкап не сделан — лог выше.")
+    remote = r.marks["BR_FILE"]
+    name = remote.rsplit("/", 1)[-1]
+    local = _store(p.id) / name
+    try:
+        await ssh.download(old, remote, str(local))
+        r2 = await run_task(bot, chat, new, "Backup-Restore на новом сервере",
+                            brscripts.prepare_target(r.marks.get("BR_CONF", ""), r.marks.get("BR_CRONL", "")), timeout=600)
+        if not r2.ok:
+            return await fail("Не поставил Backup-Restore на новый сервер — лог выше.")
+        target = f"{brscripts.DIR}/backup/{name}"
+        await ssh.upload(new, str(local), target)
+    except Exception as e:  # noqa: BLE001
+        return await fail(f"Не перекинул архив: <code>{h(e)}</code>.")
+    r3 = await run_task(bot, chat, new, "rw-backup restore (ответы — автоматически)", brscripts.restore_moved(target),
+                        timeout=3900)
+    if not r3.ok:
+        return await fail("Восстановление на новом сервере не прошло — лог выше.")
+    m = await _mod(p.id)
+    if m:
+        m.server_id = new.id
+        m.secrets_enc = crypto.enc(json.dumps({**_conf(m), "moved_from": old.id, "installed": True}))
+        await db.save(m)
+    size = local.stat().st_size / 1024 / 1024
+    await after_restore(c, bot, p, old, new, True,
+                        f"✅ Панель восстановлена их скриптом на {h(new.name)}. Архив ({size:.1f} МБ) сохранён в боте.",
+                        engine="br")
+
+
+async def move_to(bot: Bot, chat: int, p: db.Panel, new: db.Server, saved: tuple = ("", "")) -> str | None:
+    """Переезд нашим бэкапом: Backup-Restore (если стоит) — на новый сервер с теми же настройками.
+    saved — его config.env и cron из нашего архива (если старый сервер уже недоступен)."""
+    m = await panel_mod(p.id)
+    if (not m and not saved[0]) or (m and m.server_id == new.id):
+        return None
+    m = m or db.Mod(kind=KIND, panel_id=p.id, secrets_enc=crypto.enc(json.dumps({"installed": True})))
+    old = await db.get(db.Server, m.server_id) if m.server_id else None
+    from ..scripts import _script
+    try:
+        if not old:
+            raise RuntimeError
+        _, out = await ssh.run(old, _script(
+            f'mark C "$(base64 -w0 {brscripts.DIR}/config.env 2>/dev/null)"\n'
+            f'mark L "$(crontab -l 2>/dev/null | grep -F \'{brscripts.DIR}/backup-restore.sh backup\' | base64 -w0)"\n'), timeout=60)
+        mk = dict(MARK_RE.findall(out))
+    except Exception:  # noqa: BLE001
+        mk = {}
+    conf, cron = mk.get("C") or saved[0], mk.get("L") or saved[1]
+    if not conf:
+        return "💾 Backup-Restore не перенёс: не прочитал его config.env — поставь заново из 🧩 Модификаций"
+    r2 = await run_task(bot, chat, new, "Backup-Restore на новом сервере",
+                        brscripts.prepare_target(conf, cron), timeout=600)
+    if not r2.ok:
+        return "💾 Backup-Restore не поставился на новый сервер — поставь из 🧩 Модификаций"
+    m.server_id = new.id
+    conf2 = {**_conf(m), "installed": True}
+    if old:
+        conf2["moved_from"] = old.id
+    m.secrets_enc = crypto.enc(json.dumps(conf2))
+    await db.save(m)
+    return "💾 Backup-Restore переехал с теми же настройками (на старом выключу вместе со старой панелью)"
+
+
+async def cleanup_old(bot: Bot, chat: int, p: db.Panel, old: db.Server) -> None:
+    """Старая панель остановлена — убрать там cron Backup-Restore, чтобы не слал бэкапы пустой панели."""
+    m = await _mod(p.id)
+    if m and _conf(m).get("moved_from") == old.id:
+        await run_task(bot, chat, old, "Backup-Restore на старом сервере — выключаю", brscripts.REMOVE)
+        conf = _conf(m)
+        conf.pop("moved_from", None)
+        m.secrets_enc = crypto.enc(json.dumps(conf))
+        await db.save(m)
+
+
+async def undo_move(bot: Bot, chat: int, p: db.Panel, new: db.Server) -> None:
+    m = await _mod(p.id)
+    if m and _conf(m).get("moved_from"):
+        conf = _conf(m)
+        m.server_id = conf.pop("moved_from")
+        m.secrets_enc = crypto.enc(json.dumps(conf))
+        await db.save(m)
+        await run_task(bot, chat, new, "Backup-Restore на новом сервере — убираю", brscripts.REMOVE)

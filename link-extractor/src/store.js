@@ -40,7 +40,7 @@ const ENV_IMPORT = {
 const DEFAULTS = {
   panelName: '', panelDomain: '', subPathPrefix: '', onlyActive: true, autoUpdate: true, updateIntervalMinutes: 10,
   remnawaveAutoUpdate: false, remnawaveUpdateHours: 24, backupHours: 24, backupKeep: 14, backupToTelegram: true,
-  passwordLogin: true, tgClientId: '', tgAllowedIds: '',
+  passwordLogin: true, tgClientId: '', tgAllowedIds: '', backupChatId: '', backupThreadId: '',
 };
 const randomSecret = (n) => crypto.randomBytes(n).toString('base64url').slice(0, n);
 
@@ -609,6 +609,12 @@ async function setSettings(patch) {
     if (id && !/^\d{5,15}$/.test(id)) throw new Error('Client ID — число (id бота)');
     st.tgClientId = id;
     if (!id) { delete state.secrets.tgClientSecret; st.passwordLogin = true; }
+  }
+  if (patch.backupChatId !== undefined) {  // куда слать бэкапы: '' — туда же, куда уведомления
+    const c = String(patch.backupChatId || '').trim(); const t = String(patch.backupThreadId || '').trim();
+    if (c && !/^-?\d{3,20}$/.test(c)) throw new Error('ID чата — число');
+    if (t && !/^\d{1,12}$/.test(t)) throw new Error('ID топика — число');
+    st.backupChatId = c; st.backupThreadId = c ? t : '';
   }
   if (typeof patch.tgClientSecret === 'string' && patch.tgClientSecret.trim()) state.secrets.tgClientSecret = patch.tgClientSecret.trim();
   if (patch.tgAllowedIds !== undefined) {

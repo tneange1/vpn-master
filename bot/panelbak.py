@@ -136,8 +136,6 @@ async def set_auto(pid: int, **kw) -> dict:
 
 
 async def loop(bot: Bot) -> None:
-    from aiogram.types import FSInputFile
-
     from . import runtime
     from .ui import h
     await asyncio.sleep(120)
@@ -153,8 +151,9 @@ async def loop(bot: Bot) -> None:
                 try:
                     b = await create(p, kind="auto")
                     if c.get("tg", True) and b["size"] <= TG_LIMIT:
-                        await bot.send_document(config.OWNER_ID, FSInputFile(b["path"]), disable_notification=True,
-                                                caption=f"🗄 Автобэкап vpn-master · панель <b>{h(p.name)}</b> · пользователей {h(b['users'])}")
+                        from . import dest
+                        await dest.send_file(bot, "pbak", b["path"], disable_notification=True,
+                                             caption=f"🗄 Автобэкап vpn-master · панель <b>{h(p.name)}</b> · пользователей {h(b['users'])}")
                 except Exception as e:  # noqa: BLE001
                     log.exception("автобэкап панели %s", p.id)
                     try:

@@ -6,7 +6,7 @@ from aiogram import Bot, F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import CallbackQuery, Message
 
 from .. import backup, config, db, selfupdate, terminal
 from ..forms import form
@@ -232,6 +232,7 @@ async def notify_if_updated(bot: Bot) -> None:
 
 @router.callback_query(F.data == "bk")
 async def bk_menu(c: CallbackQuery):
+    from .. import dest
     hours = await db.setting("backup_hours", "24")
     last = await db.setting("backup_last")
     await show(c, "💾 <b>Бэкап бота</b>\n\n"
@@ -240,6 +241,7 @@ async def bk_menu(c: CallbackQuery):
                   f"Автобэкап: {'выкл' if hours == '0' else f'каждые {hours} ч'}\n"
                   f"Последний: {h(last or '—')}",
                kb([("💾 Сделать сейчас", "bk:now"), ("♻️ Восстановить", "bk:res")],
+                  [("📬 Куда слать: " + dest.label(await dest.get("bot")), "dst:bot:bk")],
                   [(("✅ " if hours == x else "") + ("выкл" if x == "0" else f"{x}ч"), f"bk:h:{x}") for x in BACKUP_HOURS],
                   [("⬅️ Назад", "bot")]))
 
@@ -247,9 +249,9 @@ async def bk_menu(c: CallbackQuery):
 async def send_backup(bot: Bot) -> None:
     from .linkext import backup_all
     path = await backup.make(await backup_all())
-    await bot.send_document(config.OWNER_ID, FSInputFile(path),
-                            caption=f"💾 Бэкап vpn-master · {path.stat().st_size // 1024} КБ\n"
-                                    "Внутри ключ шифрования — не пересылай.")
+    from .. import dest
+    await dest.send_file(bot, "bot", path, caption=f"💾 Бэкап vpn-master · {path.stat().st_size // 1024} КБ\n"
+                                                    "Внутри ключ шифрования — не пересылай.")
     await db.set_setting("backup_last", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
 
 
@@ -353,3 +355,57 @@ async def term_input(m: Message):
         await m.delete()
     except Exception:  # noqa: BLE001
         pass
+
+
+# ---- 📬 куда слать бэкапы (личка / группа с топиком)
+class Dest(StatesGroup):
+    chat = State()
+
+
+@router.callback_query(F.data.startswith("dst:"))
+async def dst_menu(c: CallbackQuery, state: FSMContext):
+    from .. import dest
+    _, kind, back, *rest = c.data.split(":")
+    if rest and rest[0] == "me":
+        await dest.set_(kind, None, None)
+    elif rest and rest[0] == "set":
+        await state.set_state(Dest.chat)
+        await state.update_data(kind=kind, back=back)
+        return await show(c, "📬 Пришли <b>ID чата</b> (группа — <code>-100…</code>) и, если нужен топик, его ID через пробел.\n"
+                             "Например: <code>-1001234567890 24393</code>\n\n"
+                             "Можно переслать сюда сообщение из группы — возьму ID чата (топик тогда не задаётся). "
+                             "ID топика — число в ссылке на сообщение: t.me/c/…/<b>24393</b>/… "
+                             "Бот должен быть в группе и иметь право писать.", kb([("✖️ Отмена", f"dst:{kind}:{back}")]))
+    d = await dest.get(kind)
+    await show(c, f"📬 <b>{h(dest.KINDS.get(kind, kind))}</b>\nСейчас: {h(dest.label(d))}",
+               kb([("👤 Мне в личку", f"dst:{kind}:{back}:me"), ("👥 В группу / топик", f"dst:{kind}:{back}:set")],
+                  [("⬅️ Назад", _BACKS.get(back, "bot") if not back.startswith("pb") else f"pb:au:{back[2:]}")]))
+
+
+_BACKS = {"bk": "bk"}
+
+
+@router.message(Dest.chat)
+async def dst_got(m: Message, state: FSMContext, bot: Bot):
+    from .. import dest
+    data = await state.get_data()
+    await state.clear()
+    chat = thread = None
+    if m.forward_origin is not None and getattr(m.forward_origin, "chat", None):
+        chat = m.forward_origin.chat.id
+    else:
+        parts = (m.text or "").split()
+        if parts and parts[0].lstrip("-").isdigit():
+            chat = int(parts[0])
+            thread = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+    back = f"dst:{data['kind']}:{data['back']}"
+    if not chat:
+        return await say(m, "❌ Не понял ID чата.", kb([("🔁 Ещё раз", back + ":set")]))
+    try:
+        await bot.send_message(chat, "✅ vpn-master: сюда будут приходить бэкапы — " + h(dest.KINDS.get(data["kind"], "")),
+                               message_thread_id=thread, disable_notification=True)
+    except Exception as e:  # noqa: BLE001
+        return await say(m, f"❌ Не могу написать в этот чат: <code>{h(e)}</code>\nДобавь бота в группу и дай право писать.",
+                         kb([("🔁 Ещё раз", back + ":set")]))
+    await dest.set_(data["kind"], chat, thread)
+    await say(m, f"✅ Бэкапы будут приходить: {h(dest.label(await dest.get(data['kind'])))}", kb([("⬅️ Назад", back)]))

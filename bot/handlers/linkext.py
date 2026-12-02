@@ -697,7 +697,7 @@ def _setting_form(name: str, title: str, prompt: str, key: str, kind: str = "tex
 
 _setting_form("lx_grpn", "✏️ Общий автовыбор", "Название, например <code>⚡ Авто · все страны</code>:", "allGroupName", back="grp")
 _setting_form("lx_refresh", "🔄 Интервал", "Как часто обновлять подписки (в минутах, 1–1440)?", "refreshMinutes", "int", 1, 1440)
-_setting_form("lx_bkh", "💾 Автобэкап", "Как часто делать автобэкап экстрактора (в часах, 1–720)?", "backupHours", "int", 1, 720)
+_setting_form("lx_bkh", "💾 Автобэкап", "Как часто делать автобэкап экстрактора (в часах, 1–720)?", "backupHours", "int", 1, 720, back="bk")
 _setting_form("lx_domain", "🌐 Домен панели", "Домен панели Remnawave (для пункта «Экстрактор ссылок» в меню панели):", "panelDomain")
 _setting_form("lx_rwtok", "🔑 Токен Remnawave", "API-токен Remnawave (сообщение удалю):", "remnawaveToken", secret=True)
 
@@ -755,15 +755,27 @@ async def lx_backups(c: CallbackQuery):
     try:
         async with await le_api.for_panel(pid) as le:
             r = await le.call("GET", "/backups")
+            st = await le.state()
     except LeError as e:
         return await _err(c, e, f"lx:v:{pid}")
+    s = st.get("settings", {})
+    n = st.get("notify") or {}
+    if s.get("backupChatId"):
+        where = f"чат {s['backupChatId']}" + (f", топик {s['backupThreadId']}" if s.get("backupThreadId") else "")
+    elif n.get("chatId"):
+        where = f"как уведомления ({n['chatId']}" + (f", топик {n['threadId']})" if n.get("threadId") else ")")
+    else:
+        where = "никуда (уведомления не настроены)"
+    if s.get("backupToTelegram") is False:
+        where = "не отправляются"
     bks = r.get("backups", [])[:10]
-    rows = [[("💾 Сделать бэкап сейчас", f"lx:bkm:{pid}")]]
+    rows = [[("💾 Сделать бэкап сейчас", f"lx:bkm:{pid}")],
+            [(f"⏰ Каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}"), ("📬 Куда слать", f"lx:bkd:{pid}")]]
     rows += [[(f"💾 {b['name'].removesuffix('.json')} · {max(1, round(b.get('size', 0) / 1024))} КБ", f"lx:bkg:{pid}:{i}")]
              for i, b in enumerate(bks)]
     rows += [[("♻️ Восстановить из файла", f"lx:bkr:{pid}")], [("⬅️ Назад", f"lx:v:{pid}")]]
     await show(c, "💾 <b>Бэкапы экстрактора</b>\n\nИсточники, ключи, связи со сквадами и хостами, настройки. "
-                  "Автоматически по расписанию (⚙️ Настройки) с отправкой сюда.\n\n"
+                  f"Автобэкап каждые {s.get('backupHours') or 24} ч, файл приходит: {h(where)}.\n\n"
                   + ("Последние:" if bks else "Бэкапов пока нет."), kb(*rows))
 
 
@@ -771,6 +783,41 @@ async def _send_backup(c: CallbackQuery, pid, name: str, caption: str):
     async with await le_api.for_panel(pid) as le:
         data = await le.call("GET", f"/backups/{name}", raw=True, timeout=300)
     await c.message.answer_document(BufferedInputFile(data, filename=name), caption=caption)
+
+
+@router.callback_query(F.data.startswith("lx:bkd:"))
+async def lx_backup_dest(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid = int(parts[2])
+    if len(parts) > 3:
+        body = {"ntf": {"backupChatId": "", "backupToTelegram": True},
+                "me": {"backupChatId": str(config.OWNER_ID), "backupThreadId": "", "backupToTelegram": True},
+                "off": {"backupToTelegram": False}}[parts[3]]
+        try:
+            await _settings_post(pid, body)
+        except LeError as e:
+            return await c.answer(str(e)[:190], show_alert=True)
+        await c.answer("Сохранено")
+        return await lx_backups(c)
+    await show(c, "📬 <b>Куда слать бэкапы экстрактора?</b>",
+               kb([("🔔 Туда же, куда уведомления", f"lx:bkd:{pid}:ntf")],
+                  [("👤 Мне в личку", f"lx:bkd:{pid}:me"), ("👥 Группа / топик", f"lx:f:lx_bkdst:{pid}")],
+                  [("🚫 Не отправлять (только хранить)", f"lx:bkd:{pid}:off")],
+                  [("⬅️ Бэкапы", f"lx:bk:{pid}")]))
+
+
+@form("lx_bkdst", "📬 Бэкапы экстрактора → группа", [
+    Field("chat", "ID группы (<code>-100…</code>). Бот экстрактора (этот бот) должен быть в ней:"),
+    Field("thread", "ID топика или «-», если без топика:", optional=True, default="-"),
+])
+async def lx_bkdst_done(event, values, ctx):
+    t = (values.get("thread") or "-").strip()
+    try:
+        await _settings_post(ctx["panel"], {"backupChatId": values["chat"].strip(),
+                                            "backupThreadId": "" if t == "-" else t, "backupToTelegram": True})
+    except LeError as e:
+        return await say(event, f"⚠️ {h(e)}", kb([("🔁 Ещё раз", f"lx:f:lx_bkdst:{ctx['panel']}")]))
+    await say(event, "✅ Бэкапы экстрактора будут приходить в эту группу.", kb([("💾 Бэкапы", f"lx:bk:{ctx['panel']}")]))
 
 
 @router.callback_query(F.data.startswith("lx:bkm:"))

@@ -35,9 +35,10 @@ async function create(data, reason = 'manual', { send = cfg('backupToTelegram') 
   const body = JSON.stringify({ app: 'link-extractor', version: 1, createdAt: new Date().toISOString(), panel: cfg('panelName') || '', data }, null, 2);
   fs.writeFileSync(path.join(DIR, name), body);
   prune('store');
-  if (send && notify.enabled()) {
+  const to = cfg('backupChatId') ? { chat: String(cfg('backupChatId')), thread: cfg('backupThreadId') || '' } : null;
+  if (send && (to || notify.enabled())) {
     const n = (data.sources || []).length;
-    await notify.sendDocument(name, Buffer.from(body), `💾 Бэкап экстрактора: ${n} источников`);
+    await notify.sendDocument(name, Buffer.from(body), `💾 Бэкап экстрактора: ${n} источников`, to);
   }
   return { name, size: body.length };
 }

@@ -43,6 +43,11 @@ if [ -d /opt/link-extractor/data ]; then
   log "Данные Link Extractor"
   (cd /opt/link-extractor && tar -czf "$W/link-extractor-data.tar.gz" data $( [ -f .env ] && echo .env )) || true
 fi
+if [ -f /opt/rw-backup-restore/config.env ]; then  # модификация Backup-Restore: её настройки и расписание
+  log "Настройки Backup-Restore"
+  cp /opt/rw-backup-restore/config.env "$W/rw-backup-restore.env"
+  crontab -l 2>/dev/null | grep -F '/opt/rw-backup-restore/backup-restore.sh backup' > "$W/rw-backup-restore.cron" || true
+fi
 IMG=$(docker inspect -f '{{.Config.Image}}' "$PC" 2>/dev/null || echo "?")
 USERS=$(docker exec "$DBH" psql -U "$DBU" -d "$DBN" -tAc 'select count(*) from users' 2>/dev/null || echo "?")
 NODES=$(docker exec "$DBH" psql -U "$DBU" -d "$DBN" -tAc 'select count(*) from nodes' 2>/dev/null || echo "?")
@@ -116,6 +121,8 @@ for i in $(seq 1 30); do
   [ -n "$PC" ] && break; sleep 2
 done
 [ -n "$PC" ] || { docker compose ps; echo "!! бэкенд панели не запустился"; exit 4; }
+[ -f "$W/rw-backup-restore.env" ] && mark BR_CONF "$(base64 -w0 "$W/rw-backup-restore.env")" && \
+  mark BR_CRONL "$(base64 -w0 "$W/rw-backup-restore.cron" 2>/dev/null)"
 mark RESTORED "$USERS|$NODES"
 rm -rf "$W" "$A"
 log "Панель восстановлена и запущена ($PC)"

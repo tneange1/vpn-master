@@ -31,12 +31,14 @@ async function send(html) {
   } catch (e) { console.warn('[telegram]', e.message); return false; }
 }
 
-async function sendDocument(filename, buf, caption) {
-  if (!enabled()) return false;
+// to = { chat, thread } — свой получатель (например, бэкапы в отдельную группу/топик)
+async function sendDocument(filename, buf, caption, to = null) {
+  const chat = (to && to.chat) || chatId(); const thread = to && to.chat ? to.thread : threadId();
+  if (!TOKEN || !chat) return false;
   try {
     const fd = new FormData();
-    fd.append('chat_id', chatId());
-    if (threadId()) fd.append('message_thread_id', threadId());
+    fd.append('chat_id', chat);
+    if (thread) fd.append('message_thread_id', thread);
     fd.append('caption', `${PANEL ? `[${PANEL}] ` : ''}${caption || ''}`.slice(0, 1000));
     fd.append('document', new Blob([buf]), filename);
     const r = await fetch(`${API}/bot${TOKEN}/sendDocument`, { method: 'POST', body: fd, signal: AbortSignal.timeout(60000) });

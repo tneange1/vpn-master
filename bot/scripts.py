@@ -1087,6 +1087,21 @@ done
 """)
 
 
+# что уже стоит на сервере: ноды remnawave (любой панели) и занятые порты — для второй ноды
+NODE_PROBE = _script(r"""
+set +e +o pipefail
+command -v docker >/dev/null 2>&1 && for c in $(docker ps -a --format '{{.Names}}|{{.Image}}' | grep -i 'remnawave/node' | cut -d'|' -f1); do
+  port=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$c" | grep -E '^(NODE_PORT|APP_PORT)=' | head -1 | cut -d= -f2)
+  dir=$(docker inspect -f '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$c" 2>/dev/null)
+  st=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)
+  mark NODE "$c|${port:-2222}|${dir:-?}|$st"
+done
+mark TCP "$(ss -Hlnt 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un | paste -sd, -)"
+mark UDP "$(ss -Hlnu 2>/dev/null | awk '{print $4}' | sed 's/.*://' | sort -un | paste -sd, -)"
+mark DIRS "$(ls -d /opt/remnanode* 2>/dev/null | paste -sd, -)"
+""")
+
+
 # ===================================================================== HTTPS-прокси для расширения (gost)
 PX_DIR = "/opt/vm-proxy"
 PX_IMAGE = "gogost/gost:latest"

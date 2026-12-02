@@ -12,7 +12,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
-from .. import crypto, db, panelbak, proxy
+from .. import crypto, db, dest, panelbak, proxy
 from ..cloudflare import CF, CfError
 from ..forms import form, start_form
 from ..panelscripts import PANEL_STOP, PANEL_UNFREEZE, node_panel_ip
@@ -192,6 +192,7 @@ async def pb_auto(c: CallbackQuery):
                   f"Хранятся последние {panelbak.KEEP_AUTO} автобэкапов, ручные — пока не удалишь.",
                kb([(("✅ " if a.get("hours") == v else "") + t, f"pb:au:{pid}:{v}") for t, v in opts],
                   [(f"📤 Копия в Telegram: {'вкл' if a.get('tg', True) else 'выкл'}", f"pb:au:{pid}:tg")],
+                  [("📬 Куда слать: " + dest.label(await dest.get("pbak")), f"dst:pbak:pb{pid}")],
                   [("⬅️ Бэкапы vpn-master", f"pb:l:{pid}")]))
 
 
@@ -281,6 +282,15 @@ async def pm_go(c: CallbackQuery, bot: Bot):
             await run_task(bot, chat, old, "Возвращаю старую панель", PANEL_UNFREEZE)
         return await say(c, "❌ На новом сервере панель не поднялась — лог выше. Старая панель снова работает.",
                          kb([("🔁 Ещё раз", f"pm:{p.id}"), ("⬅️ К панели", f"pn:v:{p.id}")]))
+    users = (r.marks.get("RESTORED", "?|?").split("|") + ["?"])[0]
+    await after_restore(c, bot, p, old, new, froze, f"✅ Панель поднята на {h(new.name)}, пользователей в базе: {h(users)}.",
+                        br_saved=(r.marks.get("BR_CONF", ""), r.marks.get("BR_CRONL", "")))
+
+
+async def after_restore(c, bot: Bot, p: db.Panel, old: db.Server, new: db.Server, froze: bool, head: str,
+                        engine: str = "vm", br_saved: tuple = ("", "")):
+    """Общий хвост переезда (наш бэкап или Backup-Restore): модификации на новый сервер, затем DNS."""
+    chat = c.message.chat.id
     le_moved = False
     if p.link_extractor:
         from .. import le_api
@@ -289,13 +299,18 @@ async def pm_go(c: CallbackQuery, bot: Bot):
             m.server_id = new.id
             await db.save(m)
             le_moved = True
-    await db.set_setting(f"pmig:{p.id}", json.dumps({"old": old.id, "new": new.id, "froze": froze,
+    await db.set_setting(f"pmig:{p.id}", json.dumps({"old": old.id, "new": new.id, "froze": froze, "engine": engine,
                                                        "old_ip": await _ip(old.host), "le": le_moved}))
+    extra = []
     if le_moved:
         from .linkext import update_le
-        await update_le(bot, chat, p)
-    users = (r.marks.get("RESTORED", "?|?").split("|") + ["?"])[0]
-    await _dns_screen(c, p, new, f"✅ Панель поднята на {h(new.name)}, пользователей в базе: {h(users)}.")
+        ok, _ = await update_le(bot, chat, p)
+        extra.append("🔗 Link Extractor " + ("переехал" if ok else "не поднялся — «🔁 Пересобрать» в его карточке"))
+    from .brmod import move_to as br_move
+    br = await br_move(bot, chat, p, new, saved=br_saved)
+    if br:
+        extra.append(br)
+    await _dns_screen(c, p, new, head + ("\n" + "\n".join(extra) if extra else ""))
 
 
 def _domains(p: db.Panel) -> list[str]:
@@ -416,6 +431,8 @@ async def pm_stop_old(c: CallbackQuery, bot: Bot):
         return await c.answer("Не знаю старый сервер", show_alert=True)
     await c.answer()
     await run_task(bot, c.message.chat.id, old, f"Остановка старой панели на {old.name}", PANEL_STOP)
+    from .brmod import cleanup_old as br_cleanup
+    await br_cleanup(bot, c.message.chat.id, p, old)
     await proxy.apply(bot, c.message.chat.id, old, "Прокси старого сервера без панели")
     await db.set_setting(f"pmig:{p.id}", None)
     await say(c, f"⏹ Старая панель на {h(old.name)} остановлена, папка и тома оставлены (можно удалить вручную).",
@@ -433,6 +450,8 @@ async def pm_undo(c: CallbackQuery, bot: Bot):
     await run_task(bot, c.message.chat.id, new, "Останавливаю панель на новом сервере", PANEL_STOP)
     if mig.get("froze"):
         await run_task(bot, c.message.chat.id, old, "Запускаю панель на старом сервере", PANEL_UNFREEZE)
+    from .brmod import undo_move
+    await undo_move(bot, c.message.chat.id, p, new)
     if mig.get("le"):
         from .. import le_api
         m = await le_api.mod_for(p.id)

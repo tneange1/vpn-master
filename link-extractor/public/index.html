@@ -173,12 +173,10 @@
       </div>
       <div class="row" style="margin-bottom:14px">
         <label class="switch"><input type="checkbox" id="cfgAutoUpd"><i></i></label><span>Автообновление экстрактора</span>
-        <label class="switch"><input type="checkbox" id="cfgRwAutoUpd"><i></i></label><span>Автообновление Remnawave</span>
       </div>
       <div class="row" style="margin-bottom:14px">
         <span class="muted">Версия: <b id="ver">—</b></span>
-        <button id="updNow">Обновить экстрактор</button>
-        <button id="updRw">Обновить Remnawave</button>
+        <span class="muted">· обновляется через бота vpn-master</span>
       </div>
       <div class="row" style="margin-bottom:14px">
         <span class="muted">Инбаунд-заглушка для хостов:</span>
@@ -269,7 +267,7 @@ async function load() {
   if (document.activeElement !== $('cfgName')) $('cfgName').value = C.panelName || '';
   if (document.activeElement !== $('cfgDomain')) $('cfgDomain').value = C.panelDomain || '';
   $('cfgBackupH').value = C.backupHours || 24;
-  $('cfgAutoUpd').checked = C.autoUpdate !== false; $('cfgRwAutoUpd').checked = !!C.remnawaveAutoUpdate;
+  $('cfgAutoUpd').checked = C.autoUpdate !== false;
   $('rwTokenState').innerHTML = STATE.squadsError ? '<span class="err">' + esc(STATE.squadsError) + '</span>' : (STATE.settings.remnawaveTokenSet ? '✅ задан здесь' : '✅ из .env');
   $('grpOn').checked = !!STATE.settings.groupsEnabled;
   $('allName').value = STATE.settings.allGroupName || '';
@@ -394,10 +392,7 @@ $('dbgBtn').onclick = async () => {
 };
 $('saveCfg').onclick = async () => { try { await api('/settings', { method: 'POST', body: { panelName: $('cfgName').value, panelDomain: $('cfgDomain').value, backupHours: +$('cfgBackupH').value } }); toast('Сохранено'); await load(); } catch (e) { toast(e.message, true); } };
 $('cfgAutoUpd').onchange = async () => { try { await api('/settings', { method: 'POST', body: { autoUpdate: $('cfgAutoUpd').checked } }); toast('Сохранено'); } catch (e) { toast(e.message, true); } };
-$('cfgRwAutoUpd').onchange = async () => { if ($('cfgRwAutoUpd').checked && !confirm('Панель Remnawave будет сама обновляться и перезапускаться. Включить?')) { $('cfgRwAutoUpd').checked = false; return; } try { await api('/settings', { method: 'POST', body: { remnawaveAutoUpdate: $('cfgRwAutoUpd').checked } }); toast('Сохранено'); } catch (e) { toast(e.message, true); } };
 $('saveRwToken').onclick = async () => { const t = $('rwToken').value.trim(); if (!t) return toast('Вставь токен', true); $('saveRwToken').disabled = true; try { await api('/settings', { method: 'POST', body: { remnawaveToken: t } }); $('rwToken').value = ''; toast('Токен подошёл, синхронизирую…'); setTimeout(load, 4000); } catch (e) { toast(e.message, true); } $('saveRwToken').disabled = false; };
-$('updNow').onclick = async () => { try { const r = await api('/update', { method: 'POST' }); toast(r.note); } catch (e) { toast(e.message, true); } };
-$('updRw').onclick = async () => { if (!confirm('Скачать новые образы Remnawave и перезапустить панель? Будет перерыв на ~10–30 секунд.')) return; try { const r = await api('/update-remnawave', { method: 'POST' }); toast(r.note); } catch (e) { toast(e.message, true); } };
 $('grpOn').onchange = async () => { $('grpOn').disabled = true; try { await api('/settings', { method: 'POST', body: { groupsEnabled: $('grpOn').checked } }); toast('Сохранено'); await load(); } catch (e) { toast(e.message, true); } $('grpOn').disabled = false; };
 $('saveAllName').onclick = async () => { try { await api('/settings', { method: 'POST', body: { allGroupName: $('allName').value } }); toast('Сохранено'); await load(); } catch (e) { toast(e.message, true); } };
 $('tgTest').onclick = async () => { try { await api('/notify-test', { method: 'POST' }); toast('Отправлено — проверь Telegram'); } catch (e) { toast(e.message, true); } };

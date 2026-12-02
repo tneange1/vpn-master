@@ -154,7 +154,7 @@ async def loop(bot: Bot) -> None:
                     b = await create(p, kind="auto")
                     if c.get("tg", True) and b["size"] <= TG_LIMIT:
                         await bot.send_document(config.OWNER_ID, FSInputFile(b["path"]), disable_notification=True,
-                                                caption=f"💾 Автобэкап панели <b>{h(p.name)}</b> · пользователей {h(b['users'])}")
+                                                caption=f"🗄 Автобэкап vpn-master · панель <b>{h(p.name)}</b> · пользователей {h(b['users'])}")
                 except Exception as e:  # noqa: BLE001
                     log.exception("автобэкап панели %s", p.id)
                     try:

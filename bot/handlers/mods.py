@@ -35,13 +35,18 @@ async def mods_panel(c: CallbackQuery):
     p = await db.get(db.Panel, c.data.split(":")[2])
     le = le_api.conf_of(await le_api.mod_for(p.id), p)
     i = p.id
-    br = await _mod("backup_restore", panel_id=i)
+    from .brmod import sync
+    server = await db.get(db.Server, p.server_id) if p.server_id else None
+    if server:
+        await c.answer("Проверяю сервер…")
+    br = await sync(p, server) if server else None
     await show(c, f"🧩 <b>Модификации · {h(p.name)}</b>\n\n"
                   "🔗 <b>Link Extractor</b> — сторонние ключи в подписках, группы стран, заглушки.\n"
-                  "💾 <b>Backup-Restore</b> — популярный бэкапер distillium: архивы по расписанию в своего бота.\n\n"
-                  "WARP ставится в карточке ноды. Встроенные бэкапы и переезд панели — «💾 Бэкапы панели» в карточке.",
-               kb([(f"🔗 Link Extractor {'✅' if le else '➕ установить'}", f"lx:v:{i}")],
-                  [(f"💾 Backup-Restore {'✅' if br and br.bot_token_enc else '➕'}", f"br:v:{i}")],
+                  "💾 <b>Backup-Restore</b> (distillium) — архивы панели по расписанию в своего Telegram-бота.\n\n"
+                  "✅ — стоит (кнопка есть в карточке панели), ⬜ — нажми, чтобы установить. "
+                  "Если что-то уже стоит на сервере, бот подхватит это сам.\nWARP — в карточке ноды.",
+               kb([("✅ 🔗 Link Extractor" if le or p.link_extractor else "⬜ 🔗 Link Extractor — установить", f"lx:v:{i}")],
+                  [("✅ 💾 Backup-Restore" if br else "⬜ 💾 Backup-Restore — установить", f"br:v:{i}")],
                   [("⬅️ К панели", f"pn:v:{i}")]))
 
 

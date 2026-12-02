@@ -54,6 +54,10 @@ async def panel_view(c: CallbackQuery):
     server = await db.get(db.Server, p.server_id)
     nodes = await db.all_(db.Node, db.Node.panel_id == p.id)
     i = p.id
+    from .brmod import panel_mod
+    br = await panel_mod(i)
+    mods = ([("🔗 Link Extractor", f"lx:v:{i}")] if p.link_extractor else []) + \
+           ([("💾 Backup-Restore", f"br:v:{i}")] if br else [])
     card = Card(f"🖥 {p.name}", [
         ("Панель", f"https://{p.domain}"),
         ("Подписка", f"https://{p.sub_domain}" if p.sub_domain else "—"),
@@ -62,16 +66,17 @@ async def panel_view(c: CallbackQuery):
         ("Прокси", (server.proxy or "caddy").capitalize() + " от бота" if p.managed_proxy and server else "не от бота"),
         ("Защита", ("🔒 " + ("Caddy with custom path" if pauth.conf(p).get("kind", "caddy") == "caddy" else "TinyAuth"))
          if p.protected else "выкл"),
-        ("Link Extractor", "✅" if p.link_extractor else "—"), ("Нод в боте", str(len(nodes))),
+        ("Link Extractor", "✅" if p.link_extractor else "—"), ("Backup-Restore", "✅" if br else "—"),
+        ("Нод в боте", str(len(nodes))),
     ])
     text = card_html(card)
     await show(c, text, card=card, markup=kb(
         [("🖥 Привязать к серверу", f"pn:srv:{i}", "danger")] if not server else [],
         [("🛰 Ноды", f"pn:nodes:{i}"), ("🌐 Хосты", f"hs:list:{i}:0")],
         [("🧬 Профили", f"pn:prof:{i}"), ("👥 Сквады", f"pn:sq:{i}")],
-        [("🔗 Link Extractor", f"lx:v:{i}"), ("🧩 Модификации", f"mod:p:{i}")] if p.link_extractor
-        else [("🧩 Модификации", f"mod:p:{i}")],
-        [("💾 Бэкапы панели", f"pb:l:{i}"), ("🚚 Переезд панели", f"pm:{i}")],
+        mods,
+        [("🧩 Модификации", f"mod:p:{i}")],
+        [("🗄 Бэкапы vpn-master", f"pb:l:{i}"), ("🚚 Переезд панели", f"pm:{i}")],
         [("🔑 Доступ к API", f"pn:api:{i}"), ("🖥 Сервер панели", f"pn:srv:{i}")],
         [("🩹 Фикс reverse proxy", f"pn:fix:{i}"), ("🔀 Caddy ⇄ Nginx", f"pn:sw:{i}")],
         [("🔒 Защита панели", f"sec:p:{i}"), ("⬆️ Обновления", f"upd:p:{i}")],

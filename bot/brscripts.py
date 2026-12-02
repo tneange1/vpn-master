@@ -112,6 +112,11 @@ L=$(ls -1t {DIR}/backup/*.tar.gz* 2>/dev/null | head -1)
 mark BR_COUNT "$(ls -1 {DIR}/backup/*.tar.gz* 2>/dev/null | wc -l)"
 E=$(tail -n 200 {DIR}/logs/*.log 2>/dev/null | grep -iE 'error|ошибк' | tail -1 | sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' | cut -c1-200)
 [ -n "$E" ] && mark BR_ERR "$E"
+if [ -f {DIR}/config.env ]; then  # настройки — чтобы подхватить уже установленный backup-restore
+  ( set +e; source {DIR}/config.env >/dev/null 2>&1
+    mark BR_TOKEN "$BOT_TOKEN"; mark BR_CHAT "$CHAT_ID"; mark BR_THREAD "$TG_MESSAGE_THREAD_ID"
+    mark BR_KEEP "${{RETAIN_BACKUPS_DAYS:-7}}"; mark BR_TIMES "$CRON_TIMES"; mark BR_UPLOAD "$UPLOAD_METHOD" )
+fi
 true
 """)
 

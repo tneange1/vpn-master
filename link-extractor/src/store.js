@@ -601,7 +601,7 @@ async function setSettings(patch) {
   if (typeof patch.panelName === 'string') st.panelName = patch.panelName.trim().slice(0, 40);
   if (typeof patch.panelDomain === 'string') st.panelDomain = patch.panelDomain.trim().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').toLowerCase();
   if (typeof patch.subPathPrefix === 'string') st.subPathPrefix = patch.subPathPrefix.trim().replace(/^\/+|\/+$/g, '');
-  for (const k of ['onlyActive', 'autoUpdate', 'remnawaveAutoUpdate', 'backupToTelegram']) if (typeof patch[k] === 'boolean') st[k] = patch[k];
+  for (const k of ['onlyActive', 'autoUpdate', 'backupToTelegram']) if (typeof patch[k] === 'boolean') st[k] = patch[k];
   num('updateIntervalMinutes', 1, 1440); num('remnawaveUpdateHours', 1, 720); num('backupHours', 1, 720); num('backupKeep', 1, 100);
   if (patch.regeneratePassword === true) state.secrets.adminPassword = randomSecret(24);
   if (patch.tgClientId !== undefined) {

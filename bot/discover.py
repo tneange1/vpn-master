@@ -92,6 +92,12 @@ async def adopt(server: db.Server, info: dict) -> list[str]:
         notes.append(f"🖥 {h(p.domain)}: подписка {h(p.sub_domain or '—')}"
                      + (" (здесь)" if p.sub_local else " (на другом сервере)")
                      + (", Link Extractor ✅" if p.link_extractor else ""))
+        try:
+            from .handlers.brmod import sync as br_sync
+            if await br_sync(p, server):
+                notes.append("💾 Backup-Restore найден на сервере — подхватил его настройки")
+        except Exception:  # noqa: BLE001
+            pass
 
     # --- Bedolaga
     bd = info["bd"]

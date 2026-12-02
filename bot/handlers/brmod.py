@@ -42,7 +42,53 @@ async def _status(server: db.Server) -> dict:
 
 
 def _sched_label(key: str) -> str:
+    if key and key.startswith("custom:"):
+        return f"своё: {key[7:]} (UTC)"
     return brscripts.SCHEDULES.get(key, ("?", ""))[0]
+
+
+def installed(m: db.Mod | None) -> bool:
+    return bool(m and _conf(m).get("installed"))
+
+
+async def panel_mod(pid: int) -> db.Mod | None:
+    """Для карточки панели — без SSH, по данным бота."""
+    m = await _mod(pid)
+    return m if installed(m) else None
+
+
+_BY_TIMES = {"@hourly": "1h", "каждые 6 ч": "6h", "03:00 15:00": "12h", "03:00": "24h", "": "off"}
+
+
+async def sync(p: db.Panel, server: db.Server, st: dict | None = None) -> db.Mod | None:
+    """Подхватить backup-restore, если он уже стоит на сервере панели (настройки — из его config.env)."""
+    st = st if st is not None else await _status(server)
+    if st.get("ERR_SSH"):
+        return await panel_mod(p.id)
+    m = await _mod(p.id)
+    if st.get("BR_INSTALLED") != "1":
+        if m and installed(m):
+            m.secrets_enc = crypto.enc(json.dumps({**_conf(m), "installed": False}))
+            await db.save(m)
+        return None
+    m = m or db.Mod(kind=KIND, panel_id=p.id)
+    conf = {**_conf(m), "installed": True}
+    tok = st.get("BR_TOKEN") or ""
+    import re
+    if re.fullmatch(r"\d+:[\w-]+", tok):
+        m.bot_token_enc = crypto.enc(tok)
+    if st.get("BR_CHAT"):
+        m.admin_ids = st["BR_CHAT"]
+    if "BR_THREAD" in st:
+        conf["thread"] = st["BR_THREAD"]
+    if (st.get("BR_KEEP") or "").isdigit():
+        conf["keep"] = int(st["BR_KEEP"])
+    if "BR_TIMES" in st:
+        t = st["BR_TIMES"].strip()
+        conf["schedule"] = _BY_TIMES.get(t, f"custom:{t}")
+    m.server_id = server.id
+    m.secrets_enc = crypto.enc(json.dumps(conf))
+    return await db.save(m)
 
 
 @router.callback_query(F.data.startswith("br:v:"))
@@ -55,13 +101,13 @@ async def br_view(c: CallbackQuery, state: FSMContext):
         return await show(c, "💾 <b>Backup-Restore</b>\n\nСтавится на сервер панели по SSH, а он не привязан.",
                           kb([("🖥 Сервер панели", f"pn:srv:{i}")], [("⬅️ Модификации", f"mod:p:{i}")]))
     await c.answer("Смотрю сервер…")
-    m, st = await _mod(i), await _status(server)
-    conf = _conf(m)
+    st = await _status(server)
     if st.get("ERR_SSH"):
-        return await show(c, f"❌ SSH: <code>{h(st['ERR_SSH'])}</code>", kb([("⬅️ Модификации", f"mod:p:{i}")]))
+        return await show(c, f"❌ SSH: <code>{h(st['ERR_SSH'])}</code>", kb([("⬅️ К панели", f"pn:v:{i}")]))
+    m = await sync(p, server, st)
+    conf = _conf(m)
     about = ("Популярный бэкапер Remnawave (github.com/distillium/remnawave-backup-restore): по расписанию делает "
-             "архив базы и папки панели и шлёт его <b>в своего Telegram-бота</b>. Настраиваю его без терминала. "
-             "Это отдельно от «💾 Бэкапы панели» в карточке — тот бэкапер встроен в vpn-master.")
+             "архив базы и папки панели и шлёт его <b>в своего Telegram-бота</b>. Ставлю и настраиваю его без терминала.")
     if st.get("BR_INSTALLED") != "1":
         return await show(c, f"💾 <b>Backup-Restore · {h(p.name)}</b> — не установлен\n\n{about}\n\n"
                              "Понадобится бот для бэкапов (@BotFather → /newbot) и chat ID, куда слать архивы "
@@ -70,7 +116,7 @@ async def br_view(c: CallbackQuery, state: FSMContext):
     last = (st.get("BR_LAST") or "").split("|")
     rows = [("Версия", st.get("BR_VERSION") or "?"),
             ("Сервер", f"{server.name} ({server.host})"),
-            ("Расписание", _sched_label(conf.get("schedule")) if conf.get("schedule") else (st.get("BR_CRON") or "выкл")),
+            ("Расписание", _sched_label(conf.get("schedule") or "off")),
             ("Хранить", f"{conf.get('keep', 7)} дн."),
             ("Куда", f"chat {m.admin_ids}" + (f", топик {conf['thread']}" if conf.get("thread") else "") if m and m.admin_ids else "—"),
             ("Архивов на сервере", st.get("BR_COUNT") or "0"),
@@ -81,7 +127,7 @@ async def br_view(c: CallbackQuery, state: FSMContext):
         [("🤖 Бот и чат", f"br:cfg:{i}:tg"), ("🗓 Срок хранения", f"br:keep:{i}")],
         [("♻️ Восстановить (терминал)", f"br:rs:{i}"), ("📋 Меню rw-backup", f"br:menu:{i}")],
         [("⬆️ Обновить скрипт", f"br:upd:{i}"), ("🗑 Удалить", f"br:del:{i}", "danger")],
-        [("⬅️ Модификации", f"mod:p:{i}")]), card=Card(f"💾 Backup-Restore · {p.name}", rows, note=note))
+        [("⬅️ К панели", f"pn:v:{i}")]), card=Card(f"💾 Backup-Restore · {p.name}", rows, note=note))
 
 
 # ---- установка / бот и чат
@@ -134,10 +180,13 @@ async def _apply(event, p: db.Panel, server: db.Server, m: db.Mod, fresh: bool):
                        brscripts.install(token=crypto.dec(m.bot_token_enc), chat=m.admin_ids or str(OWNER_ID),
                                          thread=conf.get("thread", ""), schedule=conf.get("schedule", "24h"),
                                          keep=int(conf.get("keep", 7)), fresh=fresh), timeout=600)
+    if r.ok:
+        m.secrets_enc = crypto.enc(json.dumps({**conf, "installed": True}))
+        await db.save(m)
     await say(event, ("✅ Backup-Restore настроен: " + _sched_label(conf.get("schedule", "24h")) +
                       f", хранить {conf.get('keep', 7)} дн. Нажми «▶️ Бэкап сейчас» — проверить, что архив приходит.")
               if r.ok else "❌ Не получилось — лог выше.",
-              kb([("▶️ Бэкап сейчас", f"br:now:{p.id}")] if r.ok else [], [("💾 Backup-Restore", f"br:v:{p.id}")]))
+              kb([("▶️ Бэкап сейчас", f"br:now:{p.id}")] if r.ok else [], [("💾 Backup-Restore", f"br:v:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
 
 
 async def _ctx(c: CallbackQuery):
@@ -222,4 +271,4 @@ async def br_delete(c: CallbackQuery, bot: Bot):
     r = await run_task(bot, c.message.chat.id, server, "Удаление backup-restore", brscripts.REMOVE)
     if r.ok and m:
         await db.delete(m)
-    await say(c, "✅ Удалён." if r.ok else "❌ Ошибка — лог выше.", kb([("⬅️ Модификации", f"mod:p:{p.id}")]))
+    await say(c, "✅ Удалён." if r.ok else "❌ Ошибка — лог выше.", kb([("🖥 К панели", f"pn:v:{p.id}")]))

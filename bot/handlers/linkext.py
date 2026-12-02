@@ -82,7 +82,7 @@ async def lx_main(c: CallbackQuery):
         [("🌍 Группы", f"lx:grp:{pid}"), ("🔎 Проверить подписку", f"lx:chk:{pid}")],
         [("💾 Бэкапы", f"lx:bk:{pid}"), ("⚙️ Настройки", f"lx:set:{pid}")],
         [("🔄 Обновить все подписки", f"lx:ref:{pid}")],
-        [("⬆️ Обновить экстрактор", f"lx:upd:{pid}"), ("⬆️ Обновить Remnawave", f"lx:updrw:{pid}")],
+        [("⬆️ Обновить экстрактор", f"lx:upd:{pid}")],
         [("📍 Страница: " + ("в панели (пункт меню)" if p.le_on_panel is not False else "только домен подписки"),
           f"lx:mode:{pid}"), ("🩹 Фикс маршрутов", f"lx:fix:{pid}")],
         [("🗑 Убрать", f"lx:rm:{pid}"), ("⬅️ Модификации", f"mod:p:{pid}")]))
@@ -860,14 +860,13 @@ async def lx_settings(c: CallbackQuery):
                       f"🔑 Токен Remnawave: {'⚠️ ' + h(st['squadsError']) if st.get('squadsError') else 'работает'}",
                       f"🔔 Уведомления: {notify}",
                       f"🌐 Домен панели: {h(s.get('panelDomain') or '—')}"])
-    au, rau = s.get("autoUpdate") is not False, bool(s.get("remnawaveAutoUpdate"))
+    au = s.get("autoUpdate") is not False
     await show(c, text, kb(
         [("🔄 Интервал обновления", f"lx:f:lx_refresh:{pid}"), ("🧩 Заглушка", f"lx:stub:{pid}")],
         [("🔑 Токен из панели", f"lx:rwt:{pid}"), ("✏️ Токен вручную", f"lx:f:lx_rwtok:{pid}")],
         [("🔔 Слать мне", f"lx:ntf:{pid}:me"), ("↩️ Как в .env", f"lx:ntf:{pid}:reset"), ("🔔 Тест", f"lx:test:{pid}")],
         [("🌐 Домен панели", f"lx:f:lx_domain:{pid}"), ("🔐 Вход на страницу", f"lx:lg:{pid}")],
         [(("✅" if au else "⬜") + " Автообновление экстрактора", f"lx:tg:{pid}:autoUpdate")],
-        [(("✅" if rau else "⬜") + " Автообновление Remnawave", f"lx:tg:{pid}:remnawaveAutoUpdate")],
         [(f"💾 Бэкап каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}")],
         [("⬅️ Назад", f"lx:v:{pid}")]))
 
@@ -945,8 +944,7 @@ async def lx_toggle(c: CallbackQuery):
             await le.call("POST", "/settings", {key: not cur})
     except LeError as e:
         return await c.answer(str(e)[:190], show_alert=True)
-    await c.answer("Сохранено" + (" — панель будет обновляться и перезапускаться сама" if key == "remnawaveAutoUpdate" and not cur else ""),
-                   show_alert=key == "remnawaveAutoUpdate" and not cur)
+    await c.answer("Сохранено")
     await lx_settings(c)
 
 
@@ -1076,23 +1074,6 @@ async def lx_update(c: CallbackQuery, bot: Bot):
     ok, info = await update_le(bot, c.message.chat.id, p)
     await say(c, f"✅ Link Extractor обновлён до {h(info)}" if ok else f"❌ Не обновился: {h(info)}",
               kb([("🔗 К экстрактору", f"lx:v:{p.id}")]))
-
-
-@router.callback_query(F.data.startswith("lx:updrw:"))
-async def lx_update_rw(c: CallbackQuery):
-    pid = _p(c.data)
-    await show(c, "⬆️ Обновить панель Remnawave?\nБудут скачаны новые образы и панель перезапустится (перерыв ~10–30 секунд).",
-               kb([("⬆️ Да, обновить", f"lx:updrwy:{pid}")], [("⬅️ Назад", f"lx:v:{pid}")]))
-
-
-@router.callback_query(F.data.startswith("lx:updrwy:"))
-async def lx_update_rw_yes(c: CallbackQuery, bot: Bot):
-    p = await db.get(db.Panel, _p(c.data))
-    server = await db.get(db.Server, p.server_id) if p.server_id else None
-    if not server:
-        return await c.answer("У панели нет сервера", show_alert=True)
-    await c.answer()
-    await run_task(bot, c.message.chat.id, server, "Обновление Remnawave", scripts.UPDATES["panel"])
 
 
 async def le_autoupdate_loop(bot: Bot) -> None:

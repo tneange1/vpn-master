@@ -1,4 +1,5 @@
-"""💾 Бэкапы панели Remnawave и 🚚 переезд панели на другой сервер (своя реализация, без сторонних скриптов).
+"""🗄 Бэкапы vpn-master для панели Remnawave и 🚚 переезд панели на другой сервер (своя реализация).
+С Backup-Restore (distillium, 🧩 Модификации) никак не связано.
 Бэкап бота (⚙️ Бот → 💾) и бэкапы панелей — разные вещи."""
 import dataclasses
 import json
@@ -49,9 +50,10 @@ async def _list(event, p: db.Panel, note: str | None = None):
     auto = await panelbak.auto_conf(p.id)
     rows = [(f"{KIND.get(b.get('kind'), '•')} {_when(b['mtime'])}",
              f"{_size(b['size'])} · юзеров {b.get('users', '?')}") for b in bks[:15]]
-    card = Card(f"💾 Бэкапы панели · {p.name}", rows or [("Бэкапов", "пока нет")], note=(note + "\n\n" if note else "") + (
+    card = Card(f"🗄 Бэкапы vpn-master · {p.name}", rows or [("Бэкапов", "пока нет")], note=(note + "\n\n" if note else "") + (
         f"Автобэкап: {'каждые ' + str(auto['hours']) + ' ч' if auto.get('hours') else 'выкл'}"
         f"{', копия в Telegram' if auto.get('hours') and auto.get('tg', True) else ''}.\n"
+        "Свой бэкапер бота (не Backup-Restore): архивы хранятся в vpn-master, их же использует 🚚 Переезд.\n"
         "В бэкапе всё: база панели (пользователи, подписки, сквады, хосты, ноды, профили, настройки, токены), "
         ".env с секретами, страница подписки и данные Link Extractor.\n✋ вручную · ⏰ авто · 📥 загружен · 🚚 переезд"))
     i = p.id
@@ -69,7 +71,7 @@ async def pb_make(c: CallbackQuery, bot: Bot):
     try:
         b = await panelbak.create(p, bot=bot, chat=c.message.chat.id)
     except Exception as e:  # noqa: BLE001
-        return await say(c, f"❌ Бэкап не сделан: <code>{h(e)}</code>", kb([("⬅️ Бэкапы", f"pb:l:{p.id}")]))
+        return await say(c, f"❌ Бэкап не сделан: <code>{h(e)}</code>", kb([("⬅️ Бэкапы vpn-master", f"pb:l:{p.id}")]))
     await _list(c, p, note=f"✅ Бэкап готов: {_size(b['size'])}, пользователей {b['users']}, нод {b['nodes']}")
 
 
@@ -79,7 +81,7 @@ async def pb_view(c: CallbackQuery):
     p, b = await db.get(db.Panel, pid), panelbak.get(int(pid), bid)
     if not b:
         return await c.answer("Бэкапа нет", show_alert=True)
-    card = Card(f"💾 Бэкап {_when(b['mtime'])}", [
+    card = Card(f"🗄 Бэкап vpn-master {_when(b['mtime'])}", [
         ("Тип", {"manual": "вручную", "auto": "автобэкап", "upload": "загружен из файла", "migrate": "перед переездом"}
          .get(b.get("kind"), "—")),
         ("Размер", _size(b["size"])), ("Пользователей", str(b.get("users", "?"))), ("Нод", str(b.get("nodes", "?"))),
@@ -90,7 +92,7 @@ async def pb_view(c: CallbackQuery):
                          [("♻️ Восстановить на сервер панели", f"pb:rs:{i}:{bid}")],
                          [("🚚 Поднять на другом сервере (переезд)", f"pmb:{i}:{bid}")],
                          [("🗑 Удалить", f"pb:rm:{i}:{bid}", "danger")],
-                         [("⬅️ Бэкапы", f"pb:l:{i}")]), card=card)
+                         [("⬅️ Бэкапы vpn-master", f"pb:l:{i}")]), card=card)
 
 
 @router.callback_query(F.data.startswith("pb:tg:"))
@@ -101,7 +103,7 @@ async def pb_send(c: CallbackQuery, bot: Bot):
         return await c.answer("Файл больше 49 МБ — Telegram не пропустит", show_alert=True)
     await c.answer()
     await bot.send_document(c.message.chat.id, FSInputFile(b["path"]),
-                            caption="💾 Бэкап панели. Внутри .env с секретами панели — не пересылай.")
+                            caption="🗄 Бэкап панели (vpn-master). Внутри .env с секретами панели — не пересылай.")
 
 
 @router.callback_query(F.data.startswith("pb:rm:"))
@@ -137,14 +139,14 @@ async def pb_restore(c: CallbackQuery, bot: Bot):
         await panelbak.create(p, bot=bot, chat=c.message.chat.id)
     except Exception as e:  # noqa: BLE001
         return await say(c, f"❌ Не сделал страховочный бэкап ({h(e)}) — восстановление отменено.",
-                         kb([("⬅️ Бэкапы", f"pb:l:{p.id}")]))
+                         kb([("⬅️ Бэкапы vpn-master", f"pb:l:{p.id}")]))
     r = await panelbak.restore(bot, c.message.chat.id, p, b, server)
     if r.ok and r.marks.get("LE_DATA") and p.link_extractor:
         from .linkext import update_le
         await update_le(bot, c.message.chat.id, p)
     users = (r.marks.get("RESTORED", "?|?").split("|") + ["?"])[0]
     await say(c, f"✅ Панель восстановлена, пользователей: {h(users)}." if r.ok else "❌ Восстановление не прошло — лог выше.",
-              kb([("⬅️ Бэкапы", f"pb:l:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
+              kb([("⬅️ Бэкапы vpn-master", f"pb:l:{p.id}"), ("🖥 К панели", f"pn:v:{p.id}")]))
 
 
 # ---- загрузка файла
@@ -164,12 +166,12 @@ async def pb_upload_file(m: Message, state: FSMContext, bot: Bot):
     p = await db.get(db.Panel, pid)
     if m.document.file_size and m.document.file_size > 20 * 1024 * 1024:
         return await say(m, "❌ Больше 20 МБ — Telegram не даст боту скачать. Положи архив на сервер панели "
-                            "и восстанови вручную, или сделай бэкап заново из бота.", kb([("⬅️ Бэкапы", f"pb:l:{pid}")]))
+                            "и восстанови вручную, или сделай бэкап заново из бота.", kb([("⬅️ Бэкапы vpn-master", f"pb:l:{pid}")]))
     data = (await bot.download(m.document)).read()
     try:
         b = panelbak.add_uploaded(pid, data, m.document.file_name or "")
     except RuntimeError as e:
-        return await say(m, f"❌ {h(e)}", kb([("⬅️ Бэкапы", f"pb:l:{pid}")]))
+        return await say(m, f"❌ {h(e)}", kb([("⬅️ Бэкапы vpn-master", f"pb:l:{pid}")]))
     await _list(m, p, note=f"📥 Загружен: {_size(b['size'])}, пользователей {b['users']}")
 
 
@@ -190,7 +192,7 @@ async def pb_auto(c: CallbackQuery):
                   f"Хранятся последние {panelbak.KEEP_AUTO} автобэкапов, ручные — пока не удалишь.",
                kb([(("✅ " if a.get("hours") == v else "") + t, f"pb:au:{pid}:{v}") for t, v in opts],
                   [(f"📤 Копия в Telegram: {'вкл' if a.get('tg', True) else 'выкл'}", f"pb:au:{pid}:tg")],
-                  [("⬅️ Бэкапы", f"pb:l:{pid}")]))
+                  [("⬅️ Бэкапы vpn-master", f"pb:l:{pid}")]))
 
 
 # ------------------------------------------------------------------ 🚚 переезд панели
@@ -227,7 +229,7 @@ async def pm_target_done(event, values, ctx):
     old = await db.get(db.Server, p.server_id)
     if new.id == old.id:
         return await say(event, "Это тот же сервер, где панель уже стоит. Для восстановления — «♻️ Восстановить».",
-                         kb([("⬅️ Бэкапы", f"pb:l:{p.id}")]))
+                         kb([("⬅️ Бэкапы vpn-master", f"pb:l:{p.id}")]))
     bid = ctx.get("bid")
     bots = [b for b in await db.all_(db.Bedolaga) if b.panel_id == p.id and b.server_id == old.id]
     others = [x for x in await db.all_(db.Panel) if x.server_id == old.id and x.id != p.id]

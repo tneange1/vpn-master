@@ -72,6 +72,18 @@ async def run_task(bot: Bot, chat_id: int, server: db.Server, title: str, script
         _busy(-1)
 
 
+async def run_quiet(server: db.Server, script: str, timeout: int = 2400) -> Result:
+    """Без живого лога в чате (фоновые задачи). Вывод — в Result.output."""
+    _busy(1)
+    try:
+        code, out = await ssh.run(server, script, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        return Result(False, -1, f"{type(e).__name__}: {e}", {})
+    finally:
+        _busy(-1)
+    return Result(code == 0, code, clean(out), dict(MARK_RE.findall(out)))
+
+
 async def _run_task(bot: Bot, chat_id: int, server: db.Server, title: str, script: str,
                     timeout: int = 2400) -> Result:
     """Выполнить скрипт с живым логом. Если действие запущено кнопкой/формой — лог идёт в то же

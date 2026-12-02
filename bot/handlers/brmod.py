@@ -44,6 +44,8 @@ async def _status(server: db.Server) -> dict:
 def _sched_label(key: str) -> str:
     if key and key.startswith("custom:"):
         return f"своё: {key[7:]} (UTC)"
+    if key and key.startswith("cron:"):
+        return "cron: " + key[5:].replace(";", ", ") + " (время сервера)"
     return brscripts.SCHEDULES.get(key, ("?", ""))[0]
 
 
@@ -83,9 +85,11 @@ async def sync(p: db.Panel, server: db.Server, st: dict | None = None) -> db.Mod
         conf["thread"] = st["BR_THREAD"]
     if (st.get("BR_KEEP") or "").isdigit():
         conf["keep"] = int(st["BR_KEEP"])
-    if "BR_TIMES" in st:
-        t = st["BR_TIMES"].strip()
-        conf["schedule"] = _BY_TIMES.get(t, f"custom:{t}")
+    if "BR_CRON" in st or "BR_TIMES" in st:  # правда — в crontab, CRON_TIMES в конфиге только подпись
+        cron, t = (st.get("BR_CRON") or "").strip(), (st.get("BR_TIMES") or "").strip()
+        conf["schedule"] = "off" if not cron else _BY_TIMES.get(t, f"custom:{t}") if t else f"cron:{cron}"
+    if "BR_UPLOAD" in st:
+        conf["upload"] = st["BR_UPLOAD"] or "telegram"
     m.server_id = server.id
     m.secrets_enc = crypto.enc(json.dumps(conf))
     return await db.save(m)
@@ -118,7 +122,9 @@ async def br_view(c: CallbackQuery, state: FSMContext):
             ("Сервер", f"{server.name} ({server.host})"),
             ("Расписание", _sched_label(conf.get("schedule") or "off")),
             ("Хранить", f"{conf.get('keep', 7)} дн."),
-            ("Куда", f"chat {m.admin_ids}" + (f", топик {conf['thread']}" if conf.get("thread") else "") if m and m.admin_ids else "—"),
+            ("Куда", {"s3": "S3-хранилище", "google_drive": "Google Drive"}.get(conf.get("upload"), "")
+             or (f"Telegram, chat {m.admin_ids}" + (f", топик {conf['thread']}" if conf.get("thread") else "")
+                 if m and m.admin_ids else "Telegram не настроен — «🤖 Бот и чат»")),
             ("Архивов на сервере", st.get("BR_COUNT") or "0"),
             ("Последний", f"{last[2]} · {last[1]}" if len(last) == 3 else "ещё не было")]
     note = f"⚠️ Последняя ошибка в логе: {h(st['BR_ERR'])}" if st.get("BR_ERR") else None

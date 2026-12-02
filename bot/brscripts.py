@@ -103,6 +103,7 @@ ls -1t {DIR}/backup 2>/dev/null | head -1 | sed 's/^/последний: /'
 """)
 
 STATUS = _script(rf"""
+set +e +o pipefail  # только читаем: пустой grep/ls не должен обрывать скрипт
 if [ ! -x {DIR}/backup-restore.sh ]; then mark BR_INSTALLED 0; exit 0; fi
 mark BR_INSTALLED 1
 mark BR_VERSION "$(grep -m1 '^VERSION=' {DIR}/backup-restore.sh | cut -d'"' -f2)"
@@ -112,10 +113,13 @@ L=$(ls -1t {DIR}/backup/*.tar.gz* 2>/dev/null | head -1)
 mark BR_COUNT "$(ls -1 {DIR}/backup/*.tar.gz* 2>/dev/null | wc -l)"
 E=$(tail -n 200 {DIR}/logs/*.log 2>/dev/null | grep -iE 'error|ошибк' | tail -1 | sed -e 's/\x1b\[[0-9;]*[a-zA-Z]//g' | cut -c1-200)
 [ -n "$E" ] && mark BR_ERR "$E"
-if [ -f {DIR}/config.env ]; then  # настройки — чтобы подхватить уже установленный backup-restore
-  ( set +e; source {DIR}/config.env >/dev/null 2>&1
-    mark BR_TOKEN "$BOT_TOKEN"; mark BR_CHAT "$CHAT_ID"; mark BR_THREAD "$TG_MESSAGE_THREAD_ID"
-    mark BR_KEEP "${{RETAIN_BACKUPS_DAYS:-7}}"; mark BR_TIMES "$CRON_TIMES"; mark BR_UPLOAD "$UPLOAD_METHOD" )
+CF=$(ls {DIR}/config.env 2>/dev/null || ls {DIR}/*.env 2>/dev/null | head -1)
+if [ -n "$CF" ]; then  # настройки — чтобы подхватить уже установленный backup-restore (читаю как текст, без source)
+  cv(){{ grep -E "^(export )?$1=" "$CF" | tail -1 | cut -d= -f2- | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"; }}
+  mark BR_CFG "$CF"
+  mark BR_TOKEN "$(cv BOT_TOKEN)"; mark BR_CHAT "$(cv CHAT_ID)"; mark BR_THREAD "$(cv TG_MESSAGE_THREAD_ID)"
+  mark BR_KEEP "$(cv RETAIN_BACKUPS_DAYS)"; mark BR_TIMES "$(cv CRON_TIMES)"; mark BR_UPLOAD "$(cv UPLOAD_METHOD)"
+  mark BR_PANEL_DIR "$(cv REMNALABS_ROOT_DIR)"
 fi
 true
 """)

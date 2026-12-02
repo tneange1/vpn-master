@@ -74,7 +74,8 @@ async def lx_main(c: CallbackQuery):
              f"🌍 Группы: {'вкл, стран: ' + str(len([g for g in groups if g.get('code') != 'ALL'])) if sett.get('groupsEnabled') else 'выкл'}",
              f"🧩 Заглушка: {h((stub.get('profileName') or '') + ' → ' + stub.get('tag', '')) if stub else '—'}",
              f"🔔 Уведомления: {'да' if st.get('telegram') else 'нет'} · проверка ACTIVE: {'да' if st.get('activeCheck') else 'нет'}",
-             f"🏷 Версия: {h(st.get('version') or '—')}"]
+             f"🏷 Версия: {h(st.get('version') or '—')} · встроен в бота, обновляется вместе с ним"
+             + ("" if st.get("version") == lebundle.version() else " (⏳ ждёт обновления)")]
     if st.get("squadsError"):
         lines.append(f"\n⚠️ {h(st['squadsError'])}")
     await show(c, "\n".join(lines), kb(
@@ -82,9 +83,9 @@ async def lx_main(c: CallbackQuery):
         [("🌍 Группы", f"lx:grp:{pid}"), ("🔎 Проверить подписку", f"lx:chk:{pid}")],
         [("💾 Бэкапы", f"lx:bk:{pid}"), ("⚙️ Настройки", f"lx:set:{pid}")],
         [("🔄 Обновить все подписки", f"lx:ref:{pid}")],
-        [("⬆️ Обновить экстрактор", f"lx:upd:{pid}")],
+        [("🔁 Пересобрать экстрактор", f"lx:upd:{pid}")],
         [("📍 Страница: " + ("в панели (пункт меню)" if p.le_on_panel is not False else "только домен подписки"),
-          f"lx:mode:{pid}"), ("🩹 Фикс маршрутов", f"lx:fix:{pid}")],
+          f"lx:mode:{pid}")],
         [("🗑 Убрать", f"lx:rm:{pid}"), ("⬅️ Модификации", f"mod:p:{pid}")]))
 
 
@@ -860,13 +861,11 @@ async def lx_settings(c: CallbackQuery):
                       f"🔑 Токен Remnawave: {'⚠️ ' + h(st['squadsError']) if st.get('squadsError') else 'работает'}",
                       f"🔔 Уведомления: {notify}",
                       f"🌐 Домен панели: {h(s.get('panelDomain') or '—')}"])
-    au = s.get("autoUpdate") is not False
     await show(c, text, kb(
         [("🔄 Интервал обновления", f"lx:f:lx_refresh:{pid}"), ("🧩 Заглушка", f"lx:stub:{pid}")],
         [("🔑 Токен из панели", f"lx:rwt:{pid}"), ("✏️ Токен вручную", f"lx:f:lx_rwtok:{pid}")],
         [("🔔 Слать мне", f"lx:ntf:{pid}:me"), ("↩️ Как в .env", f"lx:ntf:{pid}:reset"), ("🔔 Тест", f"lx:test:{pid}")],
         [("🌐 Домен панели", f"lx:f:lx_domain:{pid}"), ("🔐 Вход на страницу", f"lx:lg:{pid}")],
-        [(("✅" if au else "⬜") + " Автообновление экстрактора", f"lx:tg:{pid}:autoUpdate")],
         [(f"💾 Бэкап каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}")],
         [("⬅️ Назад", f"lx:v:{pid}")]))
 
@@ -1053,18 +1052,49 @@ async def le_server(p: db.Panel) -> db.Server | None:
     return await db.get(db.Server, sid) if sid else None
 
 
-async def update_le(bot: Bot, chat: int, p: db.Panel) -> tuple[bool, str]:
-    """Залить текущую версию экстрактора из репозитория бота и пересобрать (data/ и настройки остаются)."""
+async def update_le(bot: Bot | None, chat: int | None, p: db.Panel) -> tuple[bool, str]:
+    """Залить версию экстрактора из кода бота и пересобрать (data/ и настройки остаются).
+    bot=None — тихо, без лога в чате (вместе с обновлением бота)."""
+    from ..runner import run_quiet
     server = await le_server(p)
     if not server:
         return False, "у экстрактора не найден сервер"
     ver = await lebundle.push(server)
-    res = await run_task(bot, chat, server, f"Обновление Link Extractor → {ver}", scripts.link_extractor_install(
+    script = scripts.link_extractor_install(
         panel_name=p.name, panel_domain=p.domain, sub_domain=p.sub_domain, rw_token="",
-        tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, version=ver))
+        tg_token=config.BOT_TOKEN, tg_chat=config.OWNER_ID, version=ver)
+    res = (await run_task(bot, chat, server, f"Обновление Link Extractor → {ver}", script) if bot
+           else await run_quiet(server, script))
     if res.ok and server.id != p.server_id:
-        await run_task(bot, chat, server, "Link Extractor → API панели", scripts.link_extractor_remote_fix(p.api_url))
+        fix = scripts.link_extractor_remote_fix(p.api_url)
+        await (run_task(bot, chat, server, "Link Extractor → API панели", fix) if bot else run_quiet(server, fix))
+    if not res.ok and not bot:
+        tail = [x for x in res.output.strip().splitlines() if x.strip()][-3:]
+        return False, " / ".join(tail)[:300] or f"код {res.code}"
     return res.ok, ver
+
+
+async def sync_all(force: bool = False) -> list[str]:
+    """Привести все экстракторы к версии, встроенной в бота. Тихо; возвращает строки отчёта."""
+    import logging
+    want, lines = lebundle.version(), []
+    for p in await db.all_(db.Panel):
+        if not p.link_extractor:
+            continue
+        try:
+            try:
+                async with await le_api.for_panel(p.id) as le:
+                    cur = str((await le.call("GET", "/state", timeout=20)).get("version") or "")
+            except LeError:
+                cur = ""
+            if cur == want and not force:
+                continue
+            ok, info = await update_le(None, None, p)
+            lines.append(f"🔗 Link Extractor · {h(p.name)}: " + (f"✅ {h(info)}" if ok else f"❌ {h(info)}"))
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger("le").exception("обновление экстрактора %s", p.id)
+            lines.append(f"🔗 Link Extractor · {h(p.name)}: ❌ {h(e)}")
+    return lines
 
 
 @router.callback_query(F.data.startswith("lx:upd:"))
@@ -1072,33 +1102,22 @@ async def lx_update(c: CallbackQuery, bot: Bot):
     p = await db.get(db.Panel, _p(c.data))
     await c.answer("Обновляю…")
     ok, info = await update_le(bot, c.message.chat.id, p)
-    await say(c, f"✅ Link Extractor обновлён до {h(info)}" if ok else f"❌ Не обновился: {h(info)}",
+    await say(c, f"✅ Link Extractor пересобран: {h(info)}" if ok else f"❌ Не пересобрался: {h(info)}",
               kb([("🔗 К экстрактору", f"lx:v:{p.id}")]))
 
 
 async def le_autoupdate_loop(bot: Bot) -> None:
-    """После обновления бота — обновить экстракторы, если код экстрактора в репозитории поменялся."""
+    """Экстрактор встроен в бота: обновляется вместе с ним (см. common.notify_if_updated),
+    а здесь — страховка раз в 6 ч, если тогда сервер был недоступен."""
     import asyncio
-    import logging
-    await asyncio.sleep(90)
     while True:
-        want = lebundle.version()
-        for p in await db.all_(db.Panel):
-            if not p.link_extractor:
-                continue
-            try:
-                async with await le_api.for_panel(p.id) as le:
-                    st = await le.call("GET", "/state", timeout=20)
-                cur = str(st.get("version") or "")
-                auto = (st.get("settings") or {}).get("autoUpdate", True)
-                if cur != want and auto is not False:
-                    ok, info = await update_le(bot, config.OWNER_ID, p)
-                    await bot.send_message(config.OWNER_ID, f"🔗 Link Extractor · {h(p.name)}: "
-                                           + (f"обновлён {h(cur or '?')} → {h(info)}" if ok else f"обновление не прошло ({h(info)})"),
-                                           disable_notification=True)
-            except Exception:  # noqa: BLE001
-                logging.getLogger("le").exception("автообновление экстрактора %s", p.id)
         await asyncio.sleep(6 * 3600)
+        lines = await sync_all()
+        if lines:
+            try:
+                await bot.send_message(config.OWNER_ID, "\n".join(lines), disable_notification=True)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 async def backup_all() -> dict[str, bytes]:

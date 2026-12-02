@@ -81,7 +81,7 @@ async def main() -> None:
         await webapi.start()
     except Exception:  # noqa: BLE001
         logging.exception("веб-сервер API расширения не запустился")
-    await common.notify_if_updated(bot)
+    asyncio.create_task(common.notify_if_updated(bot))  # экстрактор обновляется в фоне, бот уже отвечает
     try:
         await bot.send_message(config.OWNER_ID, "🛰 VPN Master запущен. /menu")
     except Exception:  # noqa: BLE001

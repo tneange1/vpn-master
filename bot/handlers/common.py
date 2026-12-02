@@ -202,14 +202,32 @@ async def notify_if_updated(bot: Bot) -> None:
     st = selfupdate.status()
     commit = st.get("commit")
     last = await db.setting("last_commit")
+    from .linkext import sync_all
+    msg = None
+    head = ""
     if commit and commit != last:
         await db.set_setting("last_commit", commit)
         if last:
+            head = (f"🔄 Бот обновлён: <code>{h(last)}</code> → <code>{h(commit)}</code>\n"
+                    f"{h(st.get('subject', ''))}")
+            le_panels = [p for p in await db.all_(db.Panel) if p.link_extractor]
             try:
-                await bot.send_message(config.OWNER_ID, f"🔄 Бот обновлён: <code>{h(last)}</code> → "
-                                                        f"<code>{h(commit)}</code>\n{h(st.get('subject', ''))}")
+                msg = await bot.send_message(config.OWNER_ID, head + ("\n\n⏳ Обновляю встроенный Link Extractor…"
+                                                                      if le_panels else ""))
             except Exception:  # noqa: BLE001
                 pass
+    # экстрактор — часть бота: его версия всегда = версия бота
+    lines = await sync_all()
+    if msg:
+        try:
+            await msg.edit_text(head + ("\n\n" + "\n".join(lines) if lines else ""))
+        except Exception:  # noqa: BLE001
+            pass
+    elif lines:
+        try:
+            await bot.send_message(config.OWNER_ID, "\n".join(lines), disable_notification=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 @router.callback_query(F.data == "bk")

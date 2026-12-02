@@ -39,7 +39,7 @@ const ENV_IMPORT = {
 };
 const DEFAULTS = {
   panelName: '', panelDomain: '', subPathPrefix: '', onlyActive: true, autoUpdate: true, updateIntervalMinutes: 10,
-  remnawaveAutoUpdate: false, remnawaveUpdateHours: 24, backupHours: 24, backupKeep: 14, backupToTelegram: true,
+  remnawaveAutoUpdate: false, remnawaveUpdateHours: 24, backupHours: 24, backupKeep: 14, backupKeepDays: 0, backupToTelegram: true,
   passwordLogin: true, tgClientId: '', tgAllowedIds: '', backupChatId: '', backupThreadId: '',
 };
 const randomSecret = (n) => crypto.randomBytes(n).toString('base64url').slice(0, n);
@@ -602,7 +602,7 @@ async function setSettings(patch) {
   if (typeof patch.panelDomain === 'string') st.panelDomain = patch.panelDomain.trim().replace(/^https?:\/\//, '').replace(/[/:].*$/, '').toLowerCase();
   if (typeof patch.subPathPrefix === 'string') st.subPathPrefix = patch.subPathPrefix.trim().replace(/^\/+|\/+$/g, '');
   for (const k of ['onlyActive', 'autoUpdate', 'backupToTelegram']) if (typeof patch[k] === 'boolean') st[k] = patch[k];
-  num('updateIntervalMinutes', 1, 1440); num('remnawaveUpdateHours', 1, 720); num('backupHours', 1, 720); num('backupKeep', 1, 100);
+  num('updateIntervalMinutes', 1, 1440); num('remnawaveUpdateHours', 1, 720); num('backupHours', 1, 720); num('backupKeep', 1, 1000); num('backupKeepDays', 0, 3650);
   if (patch.regeneratePassword === true) state.secrets.adminPassword = randomSecret(24);
   if (patch.tgClientId !== undefined) {
     const id = String(patch.tgClientId || '').trim();

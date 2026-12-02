@@ -51,10 +51,32 @@ def _save_meta(path: Path, meta: dict) -> None:
     path.with_suffix("").with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False))
 
 
-def _prune(pid: int) -> None:
-    autos = [x for x in items(pid) if x.get("kind") == "auto"]
-    for x in autos[KEEP_AUTO:]:
-        remove(pid, x["id"])
+async def keep_conf(pid: int) -> dict:
+    raw = await db.setting(f"pbak_keep:{pid}")
+    try:
+        d = json.loads(raw) if raw else {}
+    except ValueError:
+        d = {}
+    return {"keep": int(d.get("keep", KEEP_AUTO)), "days": float(d.get("days", 0)), "manual": bool(d.get("manual"))}
+
+
+def prune_now(pid: int, pol: dict) -> int:
+    """Политика хранения: последние keep и не старше days; ручные — только если pol['manual'].
+    Самый свежий бэкап не удаляется. Бэкапы «перед переездом» не трогаем."""
+    cand = [x for x in items(pid) if x.get("kind") != "migrate" and (pol.get("manual") or x.get("kind") != "manual")]
+    gone = 0
+    for i, x in enumerate(cand):
+        if i == 0:
+            continue
+        old = pol.get("days") and time.time() - x["mtime"] > pol["days"] * 86400
+        if (pol.get("keep") and i >= pol["keep"]) or old:
+            remove(pid, x["id"])
+            gone += 1
+    return gone
+
+
+async def _prune(pid: int) -> None:
+    prune_now(pid, await keep_conf(pid))
 
 
 async def create(p: db.Panel, *, bot: Bot | None = None, chat: int | None = None, freeze: bool = False,
@@ -84,7 +106,7 @@ async def create(p: db.Panel, *, bot: Bot | None = None, chat: int | None = None
     meta = {"kind": kind, "users": users, "nodes": nodes, "image": image, "server": server.name,
             "host": server.host, "created": time.time()}
     _save_meta(local, meta)
-    _prune(p.id)
+    await _prune(p.id)
     return {"id": local.name.split(".")[0], "path": local, "size": local.stat().st_size, **meta}
 
 

@@ -23,8 +23,11 @@ function list() {
   } catch { return []; }
 }
 
+// Политика хранения: последние backupKeep штук и не старше backupKeepDays дней (0 — без срока); самый свежий остаётся
 function prune(kind) {
-  const old = list().filter((b) => b.kind === kind).slice(KEEP());
+  const all = list().filter((b) => b.kind === kind);
+  const days = Number(cfg('backupKeepDays')) || 0;
+  const old = all.filter((b, i) => i > 0 && (i >= KEEP() || (days && Date.now() - Date.parse(b.time) > days * 864e5)));
   for (const b of old) { try { fs.unlinkSync(path.join(DIR, b.name)); } catch { /* ignore */ } }
 }
 
@@ -71,4 +74,4 @@ function schedule(getState, getCfg) {
   setTimeout(tick, 30000).unref();
 }
 
-module.exports = { list, create, read, parseRestore, schedule, DIR };
+module.exports = { prune, list, create, read, parseRestore, schedule, DIR };

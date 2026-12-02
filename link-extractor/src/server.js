@@ -249,7 +249,12 @@ async function handleAdmin(req, res, pathname) {
       if (!notify.enabled()) return send(res, 400, { error: 'В .env не заданы TG_BOT_TOKEN и TG_CHAT_ID' });
       return (await notify.send('✅ Тестовое уведомление: бот настроен правильно')) ? send(res, 200, { ok: true }) : send(res, 502, { error: 'Telegram не принял сообщение — проверь токен и chat id (бот должен быть в чате)' });
     }
-    if (route === 'POST /settings') { return send(res, 200, await store.setSettings(await readBody(req))); }
+    if (route === 'POST /settings') {
+      const body = await readBody(req);
+      const out = await store.setSettings(body);
+      if (body && (body.backupKeep !== undefined || body.backupKeepDays !== undefined)) backup.prune('store');
+      return send(res, 200, out);
+    }
     const m = sub.match(/^\/api\/sources\/([0-9a-f-]{36})$/);
     if (m && req.method === 'PATCH') { const s = await store.update(m[1], await readBody(req)); return s ? send(res, 200, s) : send(res, 404, { error: 'not found' }); }
     if (m && req.method === 'DELETE') { const q = new URL(req.url, 'http://x').searchParams; return send(res, (await store.remove(m[1], { deleteSquad: q.get('deleteSquad') === '1' })) ? 200 : 404, { ok: true }); }

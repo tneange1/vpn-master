@@ -44,11 +44,49 @@ async def make(extra: dict[str, bytes] | None = None) -> Path:
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
     shutil.rmtree(tmp, ignore_errors=True)
-    # храним последние 10 локально
-    olds = sorted(archive.parent.glob("vpn-master-*.tar.gz"))[:-10]
-    for o in olds:
-        o.unlink(missing_ok=True)
     return archive
+
+
+def prune(files: list[Path], keep: int = 0, days: float = 0) -> list[Path]:
+    """Политика хранения: оставить последние keep (0 — без ограничения) и не старше days дней (0 — без).
+    Самый свежий не удаляется никогда. Возвращает удалённые."""
+    import time
+    files = sorted(files, key=lambda f: f.stat().st_mtime, reverse=True)
+    gone = []
+    for i, f in enumerate(files):
+        if i == 0:
+            continue
+        old = days and time.time() - f.stat().st_mtime > days * 86400
+        if (keep and i >= keep) or old:
+            f.unlink(missing_ok=True)
+            gone.append(f)
+    return gone
+
+
+async def keep_policy(key: str, default_keep: int = 10) -> dict:
+    import json
+    from . import db
+    raw = await db.setting(key)
+    try:
+        d = json.loads(raw) if raw else {}
+    except ValueError:
+        d = {}
+    return {"keep": int(d.get("keep", default_keep)), "days": float(d.get("days", 0))}
+
+
+async def set_keep_policy(key: str, **kw) -> dict:
+    import json
+    from . import db
+    d = await keep_policy(key)
+    d.update(kw)
+    await db.set_setting(key, json.dumps(d))
+    return d
+
+
+def policy_text(pol: dict) -> str:
+    k = f"последние {pol['keep']}" if pol.get("keep") else "все"
+    d = f", не старше {pol['days']:g} дн." if pol.get("days") else ""
+    return k + d
 
 
 async def restore(archive: Path) -> str:

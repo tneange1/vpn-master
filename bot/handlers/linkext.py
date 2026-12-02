@@ -770,7 +770,9 @@ async def lx_backups(c: CallbackQuery):
         where = "не отправляются"
     bks = r.get("backups", [])[:10]
     rows = [[("💾 Сделать бэкап сейчас", f"lx:bkm:{pid}")],
-            [(f"⏰ Каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}"), ("📬 Куда слать", f"lx:bkd:{pid}")]]
+            [(f"⏰ Каждые {s.get('backupHours') or 24} ч", f"lx:f:lx_bkh:{pid}"), ("📬 Куда слать", f"lx:bkd:{pid}")],
+            [(f"🗂 Хранить: {s.get('backupKeep') or 14} шт." + (f", ≤{s['backupKeepDays']} дн." if s.get("backupKeepDays") else ""),
+              f"lx:bkk:{pid}")]]
     rows += [[(f"💾 {b['name'].removesuffix('.json')} · {max(1, round(b.get('size', 0) / 1024))} КБ", f"lx:bkg:{pid}:{i}")]
              for i, b in enumerate(bks)]
     rows += [[("♻️ Восстановить из файла", f"lx:bkr:{pid}")], [("⬅️ Назад", f"lx:v:{pid}")]]
@@ -783,6 +785,27 @@ async def _send_backup(c: CallbackQuery, pid, name: str, caption: str):
     async with await le_api.for_panel(pid) as le:
         data = await le.call("GET", f"/backups/{name}", raw=True, timeout=300)
     await c.message.answer_document(BufferedInputFile(data, filename=name), caption=caption)
+
+
+@router.callback_query(F.data.startswith("lx:bkk:"))
+async def lx_backup_keep(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid = int(parts[2])
+    try:
+        if len(parts) > 4:
+            await _settings_post(pid, {"backupKeep" if parts[3] == "k" else "backupKeepDays": int(parts[4])})
+        async with await le_api.for_panel(pid) as le:
+            st = (await le.state()).get("settings", {})
+    except LeError as e:
+        return await c.answer(str(e)[:190], show_alert=True)
+    k, d = int(st.get("backupKeep") or 14), int(st.get("backupKeepDays") or 0)
+    await show(c, "🗂 <b>Бэкапы экстрактора: сколько хранить на сервере</b>\n"
+                  f"Сейчас: последние {k}" + (f", не старше {d} дн." if d else ", без срока") +
+                  ". Самый свежий не удаляется. Лишние удаляются сразу.\n\nСколько штук / не старше:",
+               kb([((("✅ " if k == n else "") + str(n)), f"lx:bkk:{pid}:k:{n}") for n in (3, 7, 14, 30, 100)],
+                  [((("✅ " if d == n else "") + (f"{n} дн." if n else "без срока")), f"lx:bkk:{pid}:d:{n}")
+                   for n in (0, 7, 14, 30, 90)],
+                  [("⬅️ Бэкапы", f"lx:bk:{pid}")]))
 
 
 @router.callback_query(F.data.startswith("lx:bkd:"))

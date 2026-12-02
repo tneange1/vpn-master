@@ -239,8 +239,10 @@ async def bk_menu(c: CallbackQuery):
                   "Архив: полный дамп PostgreSQL (серверы, ключи, панели, настройки) + master.key.\n"
                   "⚠️ В архиве ключ расшифровки — храни его как пароли.\n\n"
                   f"Автобэкап: {'выкл' if hours == '0' else f'каждые {hours} ч'}\n"
-                  f"Последний: {h(last or '—')}",
+                  f"Последний: {h(last or '—')}\n"
+                  f"Хранить на сервере бота: {backup.policy_text(await backup.keep_policy('bk_keep', 10))}",
                kb([("💾 Сделать сейчас", "bk:now"), ("♻️ Восстановить", "bk:res")],
+                  [("🗂 Сколько хранить", "keep:bk")],
                   [("📬 Куда слать: " + dest.label(await dest.get("bot")), "dst:bot:bk")],
                   [(("✅ " if hours == x else "") + ("выкл" if x == "0" else f"{x}ч"), f"bk:h:{x}") for x in BACKUP_HOURS],
                   [("⬅️ Назад", "bot")]))
@@ -249,6 +251,8 @@ async def bk_menu(c: CallbackQuery):
 async def send_backup(bot: Bot) -> None:
     from .linkext import backup_all
     path = await backup.make(await backup_all())
+    pol = await backup.keep_policy("bk_keep", 10)
+    backup.prune(list(path.parent.glob("vpn-master-*.tar.gz")), pol["keep"], pol["days"])
     from .. import dest
     await dest.send_file(bot, "bot", path, caption=f"💾 Бэкап vpn-master · {path.stat().st_size // 1024} КБ\n"
                                                     "Внутри ключ шифрования — не пересылай.")
@@ -409,3 +413,55 @@ async def dst_got(m: Message, state: FSMContext, bot: Bot):
                          kb([("🔁 Ещё раз", back + ":set")]))
     await dest.set_(data["kind"], chat, thread)
     await say(m, f"✅ Бэкапы будут приходить: {h(dest.label(await dest.get(data['kind'])))}", kb([("⬅️ Назад", back)]))
+
+
+# ---- политика хранения бэкапов (общий экран): keep:<вид>[:<id>][:k|d:<значение>]
+KEEP_KINDS = {
+    "bk": ("💾 Бэкапы бота vpn-master", lambda i: "bk_keep", 10, "bk"),
+    "pb": ("🗄 Бэкапы vpn-master панели", lambda i: f"pbak_keep:{i}", 10, None),
+}
+KEEP_COUNTS = [3, 5, 10, 20, 50, 0]
+KEEP_DAYS = [0, 7, 14, 30, 90]
+
+
+@router.callback_query(F.data.startswith("keep:"))
+async def keep_menu(c: CallbackQuery):
+    parts = c.data.split(":")
+    kind = parts[1]
+    ident = parts[2] if kind == "pb" else ""
+    rest = parts[3:] if kind == "pb" else parts[2:]
+    title, key_of, default, back = KEEP_KINDS[kind]
+    key = key_of(ident)
+    if rest:
+        if rest[0] == "k":
+            await backup.set_keep_policy(key, keep=int(rest[1]))
+        elif rest[0] == "d":
+            await backup.set_keep_policy(key, days=float(rest[1]))
+        elif rest[0] == "m":
+            pol = await backup.keep_policy(key, default)
+            raw = await db.setting(key)
+            import json as _j
+            d = _j.loads(raw) if raw else {}
+            d["manual"] = not d.get("manual", False)
+            await db.set_setting(key, _j.dumps({**pol, **d}))
+        if kind == "pb":
+            from .. import panelbak
+            panelbak.prune_now(int(ident), await panelbak.keep_conf(int(ident)))
+        else:
+            from pathlib import Path
+            pol = await backup.keep_policy(key, default)
+            backup.prune(list(Path(config.DATA_DIR).glob("**/vpn-master-*.tar.gz")), pol["keep"], pol["days"])
+    pol = await backup.keep_policy(key, default)
+    raw = await db.setting(key)
+    import json as _j
+    manual = bool((_j.loads(raw) if raw else {}).get("manual"))
+    pre = f"keep:{kind}:{ident}:" if kind == "pb" else f"keep:{kind}:"
+    rows = [[((("✅ " if pol["keep"] == n else "") + (f"{n}" if n else "все")), f"{pre}k:{n}") for n in KEEP_COUNTS],
+            [((("✅ " if pol["days"] == d else "") + (f"{d} дн." if d else "без срока")), f"{pre}d:{d}") for d in KEEP_DAYS]]
+    if kind == "pb":
+        rows.append([(("✅" if manual else "⬜") + " Чистить и ручные бэкапы", f"{pre}m:1")])
+    rows.append([("⬅️ Назад", back or f"pb:l:{ident}")])
+    await show(c, f"🗂 <b>{title}: сколько хранить локально</b>\n\nСейчас: {backup.policy_text(pol)}"
+                  + ("" if kind != "pb" else ("; ручные — тоже" if manual else "; ручные — пока не удалишь сам")) +
+                  ".\nСамый свежий бэкап не удаляется никогда. Лишние удаляются сразу и после каждого нового бэкапа.\n\n"
+                  "Сколько штук:\n\nНе старше:", kb(*rows))

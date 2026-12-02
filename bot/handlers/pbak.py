@@ -35,6 +35,11 @@ def _when(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
 
 
+def _keep_txt(pol: dict) -> str:
+    from ..backup import policy_text
+    return policy_text(pol) + ("" if pol.get("manual") else " (ручные — вечно)")
+
+
 KIND = {"manual": "✋", "auto": "⏰", "upload": "📥", "migrate": "🚚"}
 
 
@@ -52,6 +57,7 @@ async def _list(event, p: db.Panel, note: str | None = None):
              f"{_size(b['size'])} · юзеров {b.get('users', '?')}") for b in bks[:15]]
     card = Card(f"🗄 Бэкапы vpn-master · {p.name}", rows or [("Бэкапов", "пока нет")], note=(note + "\n\n" if note else "") + (
         f"Автобэкап: {'каждые ' + str(auto['hours']) + ' ч' if auto.get('hours') else 'выкл'}"
+        f" · хранить: {_keep_txt(await panelbak.keep_conf(p.id))}"
         f"{', копия в Telegram' if auto.get('hours') and auto.get('tg', True) else ''}.\n"
         "Свой бэкапер бота (не Backup-Restore): архивы хранятся в vpn-master, их же использует 🚚 Переезд.\n"
         "В бэкапе всё: база панели (пользователи, подписки, сквады, хосты, ноды, профили, настройки, токены), "
@@ -59,7 +65,8 @@ async def _list(event, p: db.Panel, note: str | None = None):
     i = p.id
     btns = [[(f"{KIND.get(b.get('kind'), '•')} {_when(b['mtime'])[:16]}", f"pb:v:{i}:{b['id']}")] for b in bks[:8]]
     btns += [[("➕ Создать бэкап", f"pb:mk:{i}", "success"), ("📥 Загрузить файл", f"pb:up:{i}")],
-             [("⏰ Автобэкап", f"pb:au:{i}"), ("🚚 Переезд панели", f"pm:{i}", "primary")],
+             [("⏰ Автобэкап", f"pb:au:{i}"), ("🗂 Сколько хранить", f"keep:pb:{i}")],
+             [("🚚 Переезд панели", f"pm:{i}", "primary")],
              [("⬅️ К панели", f"pn:v:{i}")]]
     await show(event, "", kb(*btns), card=card)
 
@@ -189,7 +196,7 @@ async def pb_auto(c: CallbackQuery):
     a = await panelbak.auto_conf(pid)
     opts = [("выкл", 0), ("6 ч", 6), ("12 ч", 12), ("24 ч", 24), ("3 дня", 72)]
     await show(c, f"⏰ <b>Автобэкап панели</b>\nСейчас: {'каждые ' + str(a['hours']) + ' ч' if a.get('hours') else 'выкл'}.\n"
-                  f"Хранятся последние {panelbak.KEEP_AUTO} автобэкапов, ручные — пока не удалишь.",
+                  "Сколько хранить — «🗂 Сколько хранить» в списке бэкапов.",
                kb([(("✅ " if a.get("hours") == v else "") + t, f"pb:au:{pid}:{v}") for t, v in opts],
                   [(f"📤 Копия в Telegram: {'вкл' if a.get('tg', True) else 'выкл'}", f"pb:au:{pid}:tg")],
                   [("📬 Куда слать: " + dest.label(await dest.get("pbak")), f"dst:pbak:pb{pid}")],

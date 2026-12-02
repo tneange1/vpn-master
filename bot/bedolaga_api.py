@@ -175,3 +175,42 @@ async def offer(b: db.Bedolaga) -> dict:
         if line.startswith("##OFFER "):
             return json.loads(line[8:])
     raise BdError("не прочитал тарифы: " + out.strip()[-200:])
+
+
+_STATS_PY = """
+import asyncio, json, sys
+from app.database.database import AsyncSessionLocal
+from app.database.crud.campaign import get_campaign_statistics
+async def m():
+    out = {}
+    async with AsyncSessionLocal() as db:
+        for cid in [int(x) for x in sys.argv[1].split(",") if x]:
+            try:
+                st = await get_campaign_statistics(db, cid)
+            except Exception as e:
+                out[cid] = {"error": str(e)[:100]}
+                continue
+            out[cid] = {"regs": st.get("registrations") or 0, "paid": st.get("paid_users_count") or 0,
+                        "conv": st.get("conversion_count") or 0, "rate": st.get("conversion_rate") or 0,
+                        "revenue": (st.get("total_revenue_kopeks") or 0) / 100,
+                        "trials": st.get("trial_users_count") or 0}
+    print("##STATS " + json.dumps(out))
+asyncio.run(m())
+"""
+
+
+async def stats(b: db.Bedolaga, ids: list[int]) -> dict[int, dict]:
+    """Полная статистика кампаний их же кодом: регистрации, покупки (paid), конверсия, доход ₽, триалы."""
+    ids = sorted({int(i) for i in ids if i})
+    if not ids:
+        return {}
+    s = await db.get(db.Server, b.server_id) if b.server_id else None
+    if not s:
+        raise BdError("у бота Bedolaga не привязан сервер")
+    ct = (await proxy.containers(s)).get("bot", "remnawave_bot")
+    _, out = await ssh.run(s, f"docker exec -w /app {shlex.quote(ct)} python -c {shlex.quote(_STATS_PY)} "
+                              f"{','.join(map(str, ids))} 2>&1 | tail -n 3", timeout=120)
+    for line in out.splitlines():
+        if line.startswith("##STATS "):
+            return {int(k): v for k, v in json.loads(line[8:]).items()}
+    raise BdError("не прочитал статистику кампаний: " + out.strip()[-200:])

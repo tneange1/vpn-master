@@ -36,6 +36,7 @@ DEFAULTS = {
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
 }
+WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
 MIN_BUDGET = 1.0     # бюджет объявления после пополнения — не меньше 1
 LADDER = [1, 3, 5, 10, 15, 20, 30, 45, 60]  # минуты активной работы: нет показов → CPM + шаг; дальше — каждые 30 мин
@@ -123,7 +124,10 @@ def summary(s: dict) -> dict:
     vw = sum(a.get("s", {}).get("views", 0) for a in s["ads"].values())
     ck = sum(a.get("s", {}).get("clicks", 0) for a in s["ads"].values())
     rg = sum(a.get("s", {}).get("regs", 0) for a in s["ads"].values())
+    pd = sum(a.get("s", {}).get("paid", 0) for a in s["ads"].values())
+    rv = sum(a.get("s", {}).get("revenue", 0) for a in s["ads"].values())
     return {"spent": sp, "views": vw, "clicks": ck, "regs": rg, "cpr": sp / rg if rg else None,
+            "paid": pd, "revenue": rv, "cpp": sp / pd if pd else None,
             "scouts": len(live(s, "scout")), "packs": len(live(s, "pack")),
             "stage": "разведка" if live(s, "scout") else ("пачки" if live(s, "pack") else "—")}
 
@@ -139,6 +143,10 @@ def best_text(s: dict) -> int:
     on = [t for t in s["texts"] if t.get("on", True)]
 
     def score(t):
+        if t.get("revenue") and t["spent"]:
+            return (4, t["revenue"] / t["spent"])
+        if t.get("paid") and t["spent"]:
+            return (3, t["paid"] / t["spent"])
         if t["regs"] and t["spent"]:
             return (2, t["regs"] / t["spent"])
         if t["views"] >= 1000:
@@ -231,6 +239,9 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
                     "тогда объявления создадутся без денег, пополнишь потом.")
             return []
     made = []
+    p = await ap.get(s["k"]) or {}
+    spare = [r["u"] for r in p.get("reserve") or [] if r["u"] not in s["bots"]]
+    bots = list(bots)
     for x in bots:
         if len(live(s, "scout")) >= cfg(s, "max_scout"):
             note(s, "⚠️ достигнут лимит объявлений разведки")
@@ -238,8 +249,21 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
         try:
             await cl.bot("@" + x["u"])
         except AdsError:
-            note(s, f"⛔️ @{x['u']}: Ads не принимает этого бота — пропускаю")
             s["bots"].setdefault(x["u"], {})["bad"] = 9
+            rep = None
+            while spare and not rep:
+                cand = spare.pop(0)
+                if cand in s["bots"]:
+                    continue
+                try:
+                    await cl.bot("@" + cand)
+                    rep = cand
+                except AdsError:
+                    s["bots"].setdefault(cand, {})["bad"] = 9
+            note(s, f"⛔️ @{x['u']}: Ads не принимает этого бота" + (f" — заменил на @{rep} из резерва" if rep else " — пропускаю"))
+            if rep:
+                s["bots"].setdefault(rep, {})
+                bots.append({"u": rep})
             continue
         aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], cfg(s, "scout_cpm"),
                             cfg(s, "scout_budget"), "scout", _next_text(s), uname, paused)
@@ -265,9 +289,14 @@ async def ad_gone(s: dict, aid: str, why: str) -> None:
     if a.get("camp_id") and s.get("bd") and not a.get("camp_deleted"):
         b = await db.get(db.Bedolaga, s["bd"])
         try:
-            regs = (await bd.campaigns(b)).get(a["camp_id"], {}).get("registrations_count")
-            if regs is not None:
-                a["s"]["regs"] = max(a["s"].get("regs", 0), int(regs))
+            try:
+                full = (await bd.stats(b, [a["camp_id"]])).get(int(a["camp_id"])) or {}
+            except bd.BdError:
+                full = {"regs": (await bd.campaigns(b)).get(a["camp_id"], {}).get("registrations_count")}
+            for f in ("regs", "paid", "revenue", "rate"):
+                if full.get(f) is not None:
+                    a["s"][f] = full[f]
+            a["bd_final"] = full
             await bd.delete_campaign(b, a["camp_id"])
             a["camp_deleted"] = True
         except bd.BdError as e:
@@ -521,15 +550,29 @@ async def retire(s: dict, cl, aid: str, why: str) -> None:
 
 
 # ------------------------------------------------------------------ тик
+async def bd_stats(s: dict) -> dict[int, dict]:
+    """Статистика кампаний из Bedolaga: полная (их кодом), иначе хотя бы регистрации через Web API."""
+    if not s.get("bd"):
+        return {}
+    b = await db.get(db.Bedolaga, s["bd"])
+    if not b:
+        return {}
+    ids = [a["camp_id"] for a in s["ads"].values() if a.get("camp_id") and a.get("state") in ("live", "retiring")]
+    try:
+        return await bd.stats(b, ids)
+    except bd.BdError as e:
+        if not s.get("_stats_warned"):
+            note(s, f"⚠️ полная статистика Bedolaga недоступна ({e}) — беру только регистрации")
+            s["_stats_warned"] = True
+    try:
+        return {cid: {"regs": c.get("registrations_count") or 0} for cid, c in (await bd.campaigns(b)).items()}
+    except bd.BdError as e:
+        note(s, f"⚠️ Bedolaga недоступен: {e}")
+        return {}
+
+
 async def collect(s: dict, cl) -> None:
-    regs = {}
-    if s.get("bd"):
-        b = await db.get(db.Bedolaga, s["bd"])
-        if b:
-            try:
-                regs = await bd.campaigns(b)
-            except bd.BdError as e:
-                note(s, f"⚠️ Bedolaga недоступен: {e}")
+    regs = await bd_stats(s)
     now = int(time.time())
     for aid, a in list(s["ads"].items()):
         if a.get("state") != "live":
@@ -542,15 +585,20 @@ async def collect(s: dict, cl) -> None:
             continue
         except Exception:  # noqa: BLE001
             continue
+        bst = regs.get(a.get("camp_id")) or {}
         new = {"spent": float(info.get("spent_budget") or 0), "views": int(info.get("views") or 0),
                "clicks": int(info.get("clicks") or 0),
-               "regs": int((regs.get(a.get("camp_id")) or {}).get("registrations_count") or a["s"].get("regs") or 0)}
+               "regs": int(bst.get("regs") if bst.get("regs") is not None else a["s"].get("regs") or 0),
+               "paid": int(bst.get("paid") if bst.get("paid") is not None else a["s"].get("paid") or 0),
+               "revenue": float(bst.get("revenue") if bst.get("revenue") is not None else a["s"].get("revenue") or 0),
+               "rate": float(bst.get("rate") or a["s"].get("rate") or 0)}
         old = a["s"]
         for t in s["texts"]:  # вклад текущего текста
             if t["id"] == a.get("text"):
-                t["spent"] += max(0.0, new["spent"] - old["spent"])
-                for f in ("views", "clicks", "regs"):
-                    t[f] += max(0, new[f] - old[f])
+                t["spent"] += max(0.0, new["spent"] - old.get("spent", 0))
+                for f in ("views", "clicks", "regs", "paid"):
+                    t[f] = t.get(f, 0) + max(0, new[f] - old.get(f, 0))
+                t["revenue"] = t.get("revenue", 0) + max(0.0, new["revenue"] - old.get("revenue", 0))
         a["s"] = new
         a["status"] = info.get("status")
         a["remaining"] = float(info.get("remaining_budget") or 0)
@@ -574,6 +622,10 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
     """None — ок; иначе причина «невыгодно». Порог «без регистраций» — на каждого бота объявления."""
     if st["spent"] > cfg(s, "kill_spent") * bots and not st["regs"]:
         return f"потрачено {st['spent']:.2f} без регистраций"
+    # покупки — главный результат: если у других объявлений покупки есть, а тут за двойной порог ни одной
+    if s.get("_paid_total") and st["spent"] > cfg(s, "kill_spent") * bots * 2 and not st.get("paid") \
+            and not st.get("revenue"):
+        return f"потрачено {st['spent']:.2f}, регистраций {st['regs']}, но ни одной покупки"
     if st["regs"] and avg and st["spent"] / st["regs"] > cfg(s, "kill_ratio") * avg:
         return f"регистрация {st['spent'] / st['regs']:.2f} — дороже средней {avg:.2f} в {cfg(s, 'kill_ratio'):g}+ раза"
     return None
@@ -582,6 +634,7 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
 async def decide(s: dict, cl) -> None:
     now = time.time()
     avg = _avg_cpr(s)
+    s["_paid_total"] = sum(a["s"].get("paid", 0) for a in s["ads"].values())
     budget_mode = s.get("mode") == "budget"
     # 1. созревшая разведка → классы (в бюджетном режиме это делает budget_step)
     for aid, a in ([] if budget_mode else live(s, "scout")):
@@ -697,6 +750,28 @@ def _step_up(s: dict, a: dict, now: float) -> float:
     return base * (3 if dry >= 90 else 2 if dry >= 60 else 1.5 if dry >= 30 else 1)
 
 
+async def reset_cpm(s: dict, cl) -> str:
+    """Всем живым объявлениям — CPM 0.10, подбор цены заново (найденные цены и 🔒 сбрасываются)."""
+    n, err = 0, 0
+    for aid, a in live(s):
+        try:
+            await cl.edit_ad(int(aid), cpm=MIN_CPM)
+        except Exception as e:  # noqa: BLE001
+            err += 1
+            note(s, f"⚠️ #{aid}: CPM не сбросился — {e}")
+            continue
+        a["cpm"], a["ladder"] = MIN_CPM, True
+        for f in ("found", "good", "locked", "ladder_off", "ladder_i", "dry_since", "active_since", "v_mark", "t_mark"):
+            a.pop(f, None)
+        for u in a["bots"]:
+            s["bots"].get(u, {}).pop("found", None)
+        n += 1
+        await asyncio.sleep(0.2)
+    msg = f"↩️ CPM сброшен на {MIN_CPM:g} у {n} объявлений" + (f", ошибок {err}" if err else "") + " — подбор цены заново"
+    note(s, msg)
+    return msg
+
+
 async def ladder(s: dict, cl) -> None:
     """Подбор цены разведки.
     Вверх: объявление активно, показов нет — на 1, 3, 5, 10, 15, 20, 30, 45, 60 мин (дальше каждые 30)
@@ -704,7 +779,9 @@ async def ladder(s: dict, cl) -> None:
     Вниз: показы пошли — раз в check_min минут CPM − 0.10, пока показы идут; пропали — возвращаем
     последнюю рабочую цену и фиксируем её (это и есть цена бота)."""
     now = time.time()
-    for aid, a in live(s, "scout"):
+    for aid, a in live(s):
+        if a["kind"] != "scout" and not a.get("ladder"):
+            continue
         if a.get("locked") or a.get("ladder_off"):
             continue
         try:

@@ -104,37 +104,93 @@ async def _cur(pid: int) -> str | None:
 
 
 async def _view(event, pid: int, k: str, note: str | None = None):
+    from .. import adspilot as P
     p = await ap.get(k)
     if not p:
         return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
-    cur = await _cur(pid)
-    lines = []
-    for tier, cpm in p["tiers"].items():
-        gs = [g for g in p["groups"] if g["tier"] == tier]
-        lines.append(f"\n<b>{h(tier)}</b> — CPM {money(cpm, cur) if cpm else '❗️не задан'}")
-        lines += [f"  • {h(g['name'])}: {len(g['bots'])} ботов{_mau(g)}" for g in gs]
-    if p.get("reserve"):
-        lines.append(f"\n🧰 Резерв: {len(p['reserve'])} ботов — подставлю вместо тех, кого Ads не примет")
-    if p.get("runs"):
-        lines.append(f"\n🚀 Запущено кампаний: {len(p['runs'])}")
-    tiers = list(p["tiers"])
-    rows = [[(f"💰 {t[:28]}: {money(p['tiers'][t], cur) if p['tiers'][t] else 'задать CPM'}", f"ads:pc:{pid}:{k}:{n}")]
-            for n, t in enumerate(tiers)]
-    rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}")])
-    rows.append([("🚀 Создать кампании по 10", f"ads:pl:{pid}:{k}", "success")])
-    rows.append([("🤖 Автопилот: разведка → пачки", f"ap:v:{pid}:{k}", "primary")])
-    from .. import adspilot as P
     st = await P.load(k)
+    lines = []
+    for tier in p["tiers"]:
+        gs = [g for g in p["groups"] if g["tier"] == tier]
+        n = sum(len(g["bots"]) for g in gs)
+        mau = _mau({"bots": [b for g in gs for b in g["bots"]]})
+        lines.append(f"• <b>{h(tier)}</b>: {n} ботов{mau}")
+    if p.get("reserve"):
+        lines.append(f"🧰 Резерв: {len(p['reserve'])} ботов — автопилот подставит их вместо непринятых Ads")
     if st:
-        rows.append([("Автопилот: " + P.MODES.get(st.get("mode", "full"), "") + " → переключить на "
-                      + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"), f"ap:md:{pid}:{k}:p")])
+        sm = P.summary(st)
+        lines.append(f"\n🤖 Автопилот: {P.MODES.get(st.get('mode', 'full'))} · {'▶️' if st.get('on') else '⏸'} · "
+                     f"разведка {sm['scouts']}, пачки {sm['packs']} · 👤 {sm['regs']} · 💳 {sm['paid']}")
+    rows = [[(f"📊 {t[:40]}", f"ads:pt:{pid}:{k}:{n}")] for n, t in enumerate(p["tiers"])]
+    rows.append([("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")])
+    if st:
+        rows.append([("🔀 Переключить на " + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"),
+                      f"ap:md:{pid}:{k}:p")])
+    rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}"),
+                 ("⋯ Ещё", f"ads:pm:{pid}:{k}")])
+    rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
+    await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>\n\n" + "\n".join(lines) +
+               "\n\nНажми на категорию — сводка её кампаний: показы, траты, регистрации, покупки.", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:pm:"))
+async def more(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    p = await ap.get(k)
+    cur = await _cur(int(pid))
+    rows = [[("🚀 Создать кампании по 10 вручную", f"ads:pl:{pid}:{k}")]]
+    rows += [[(f"💰 CPM «{t[:22]}»: {money(p['tiers'][t], cur) if p['tiers'][t] else '0.10'}", f"ads:pc:{pid}:{k}:{n}")]
+             for n, t in enumerate(p["tiers"])]
     if p.get("runs"):
-        rows.append([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")])
-    rows.append([("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")])
-    rows.append([("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ Пресеты", f"ads:pr:{pid}")])
-    await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>" + "\n".join(lines) +
-               "\n\n<i>Совет: дорогим ботам — высокий CPM, дешёвым — низкий. Один CPM на всех = реклама уйдёт "
-               "только в дешёвые боты (низкий) или сольёт бюджет на мелких (высокий).</i>", kb(*rows))
+        rows.append([("📊 Результаты ручных кампаний", f"ads:prs:{pid}:{k}")])
+    rows += [[("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")],
+             [("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ К пресету", f"ads:pv:{pid}:{k}")]]
+    await show(c, "⋯ <b>Ещё</b>\nРучные кампании по 10 — без автопилота: CPM на категорию задаёшь сам "
+                  "(не задан — 0.10). Обычно это не нужно — автопилот собирает пачки сам.", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:pt:"))
+async def tier_summary(c: CallbackQuery):
+    """Сводка категории пресета: кампании автопилота и ручные, где боты этой категории. Без списка ботов."""
+    from .. import adspilot as P
+    _, _, pid, k, n = c.data.split(":")
+    p = await ap.get(k)
+    tier = list(p["tiers"])[int(n)]
+    mine = {b["u"].lower() for g in p["groups"] if g["tier"] == tier for b in g["bots"]}
+    st = await P.load(k) or {"ads": {}}
+    cur = await _cur(int(pid))
+    tot = {"ads": 0, "live": 0, "cpm": [], "views": 0, "clicks": 0, "spent": 0.0, "regs": 0, "paid": 0, "revenue": 0.0}
+    cls = {}
+    for a in st["ads"].values():
+        ours = [u for u in a.get("bots") or [] if u.lower() in mine]
+        if not ours or len(ours) * 2 < len(a["bots"]):
+            continue  # объявление в основном из другой категории
+        x = a.get("s") or {}
+        tot["ads"] += 1
+        tot["live"] += a.get("state") == "live"
+        tot["cpm"].append(a.get("found") or a.get("cpm") or 0)
+        for f in ("views", "clicks", "regs", "paid"):
+            tot[f] += int(x.get(f) or 0)
+        tot["spent"] += float(x.get("spent") or 0)
+        tot["revenue"] += float(x.get("revenue") or 0)
+    for u, b in (st.get("bots") or {}).items():
+        if u.lower() in mine and b.get("cls"):
+            cls[b["cls"]] = cls.get(b["cls"], 0) + 1
+    regs, paid = tot["regs"], tot["paid"]
+    rows = [("Ботов в категории", str(len(mine))),
+            ("Объявлений", f"{tot['ads']} (работают {tot['live']})"),
+            ("Средний CPM", f"{sum(tot['cpm']) / len(tot['cpm']):.2f}" if tot["cpm"] else "—"),
+            ("Показы / клики", f"{tot['views']} / {tot['clicks']}"
+             + (f" · CTR {tot['clicks'] / tot['views'] * 100:.2f}%" if tot["views"] else "")),
+            ("Потрачено", money(tot["spent"], cur)),
+            ("Регистрации", str(regs) + (f" · {money(tot['spent'] / regs, cur)}/рег" if regs else "")),
+            ("Покупки", str(paid) + (f" · {money(tot['spent'] / paid, cur)}/покупку" if paid else "")),
+            ("Доход (Bedolaga)", f"{tot['revenue']:,.0f} ₽".replace(",", " ")),
+            ("Конверсия рег → покупка", f"{paid / regs * 100:.1f}%" if regs else "—")]
+    if cls:
+        rows.append(("Классы автопилота", ", ".join(f"{P.CLS[c_]}: {v}" for c_, v in cls.items())))
+    await show(c, "", kb([("🔄 Обновить", c.data), ("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
+               card=Card(f"📊 {tier}", rows, note="Регистрации, покупки и доход — из кампаний Bedolaga."))
 
 
 @router.callback_query(F.data.startswith("ads:pk:"))
@@ -254,7 +310,8 @@ async def tier_cpm_done(event, values, ctx):
         return await say(event, "❌ CPM в Telegram Ads — от 0.10.", kb([("⬅️ К пресету", f"ads:pv:{ctx['pid']}:{ctx['k']}")]))
     p["tiers"][ctx["tier"]] = float(values["cpm"])
     await ap.save(ctx["k"], p)
-    await _view(event, ctx["pid"], ctx["k"], note=f"✅ CPM «{h(ctx['tier'])}»: {values['cpm']}")
+    await say(event, f"✅ CPM «{h(ctx['tier'])}» для ручных кампаний: {values['cpm']}",
+              kb([("⋯ Ещё", f"ads:pm:{ctx['pid']}:{ctx['k']}")]))
 
 
 # ------------------------------------------------------------------ запуск
@@ -266,10 +323,6 @@ async def _bd_choices(values, ctx):
 @router.callback_query(F.data.startswith("ads:pl:"))
 async def launch(c: CallbackQuery, state: FSMContext):
     _, _, pid, k = c.data.split(":")
-    p = await ap.get(k)
-    miss = [t for t, v in p["tiers"].items() if not v]
-    if miss:
-        return await c.answer("Сначала задай CPM для: " + ", ".join(miss)[:150], show_alert=True)
     await start_form(c, state, "adsb_launch", ctx={"pid": int(pid), "k": k})
 
 
@@ -302,7 +355,7 @@ async def launch_done(event, values, ctx):
     total = L["budget"] * len(p["groups"])
     card = Card(f"🚀 {p['name']}", [
         ("Кампаний в Ads", f"{len(p['groups'])} (по ≤10 ботов)"),
-        ("CPM", ", ".join(f"{t.split('—')[-1].strip()[:18]}: {money(v, cur)}" for t, v in p["tiers"].items())),
+        ("CPM", ", ".join(f"{t.split('—')[-1].strip()[:18]}: {money(v or 0.1, cur)}" for t, v in p["tiers"].items())),
         ("Ссылка", f"бот {b.name}: своя метка на каждую кампанию" if b else L["url"]),
         ("Бюджет", f"{money(L['budget'], cur)} × {len(p['groups'])} = {money(total, cur)}" if L["budget"] else "не кладу"),
         ("Лимит в день", money(L["daily"], cur) if L["daily"] else "нет"),
@@ -379,7 +432,7 @@ async def launch_go(c: CallbackQuery, bot: Bot):
         if not bots:
             await step(f"❌ {h(g['name'])}: ни один бот не принят Ads")
             continue
-        cpm = p["tiers"].get(g["tier"])
+        cpm = p["tiers"].get(g["tier"]) or 0.1
         param, camp_id = None, None
         url = L.get("url")
         if b:

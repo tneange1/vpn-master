@@ -44,7 +44,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
                           f"1. <b>Разведка</b>: каждый из {n} ботов — своё объявление и своя метка Bedolaga, маленький бюджет.\n"
                           "2. Цена: старт с CPM 0.10; нет показов на 1, 3, 5, 10, 15… минуте — +0.10, пока не пойдут.\n"
                           "Каждые 10 мин — показы, клики, траты, регистрации по каждому боту.\n"
-                          "3. Через сутки бот раскладывает ботов: 💚 дешёвые (1000 показов ≤ 1), 💛 средние (≤ 3), "
+                          "3. Через выбранное время (1–24 ч) бот раскладывает ботов: 💚 дешёвые (1000 показов ≤ 1), 💛 средние (≤ 3), "
                           "❤️ дорогие; невыгодных (потратил > 3 без регистраций или регистрация вдвое дороже средней) — убирает.\n"
                           "4. Хороших собирает в <b>пачки по 10</b> со своим CPM и одинаковым бюджетом, разведку выключает "
                           "(остаток денег возвращается на аккаунт).\n"
@@ -60,6 +60,9 @@ async def _view(event, pid: int, k: str, note: str | None = None):
             ("Разведка", f"{sm['scouts']} объявл."), ("Пачки", f"{sm['packs']} объявл."),
             ("Потрачено", money(sm["spent"], cur)), ("Показы / клики", f"{sm['views']} / {sm['clicks']}"),
             ("Регистрации", str(sm["regs"]) + (f" · {money(sm['cpr'], cur)}/рег" if sm["cpr"] else "")),
+            ("Покупки (Bedolaga)", f"{sm['paid']}" + (f" · {money(sm['cpp'], cur)}/покупку" if sm["cpp"] else "")
+             + (f" · доход {sm['revenue']:,.0f} ₽".replace(",", " ") if sm["revenue"] else "")),
+            ("Разведка до решения", f"{P.cfg(s, 'warmup_h'):g} ч"),
             ("Проверка", f"каждые {P.cfg(s, 'interval_min'):g} мин · последняя {_t(s.get('last_tick'))} UTC")]
     if s.get("mode") == "budget":
         w = P.wave_info(s)
@@ -85,6 +88,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         [("🔄 Синхронизировать с Ads", f"ap:sy:{i}"),
          ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 бюджетный", f"ap:md:{i}")],
         [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
+        [("↩️ Сбросить CPM на 0.10", f"ap:rc:{i}"), ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
@@ -108,6 +112,8 @@ async def go(c: CallbackQuery, state: FSMContext):
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
     Field("budget", "Бюджет разведки на <b>каждого</b> бота (минимум Telegram — <code>1</code>; "
                     "в полном режиме можно <code>0</code> — создать без денег):", "num", optional=True, default=1),
+    Field("warmup", "⏱ Сколько часов разведки до решения по боту (класс, выключить невыгодного)?", "choice",
+          choices=[(f"{h_} ч", str(h_)) for h_ in P.WARMUPS], when=lambda v: v.get("mode") == "full"),
     Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 на 1, 3, 5, 10, 15… минуте, "
                  "пока не пойдут показы. Минимум Telegram — <code>0.10</code>:", "num", optional=True, default=0.1),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
@@ -175,6 +181,8 @@ async def go_confirm(c: CallbackQuery):
     s["url"] = (v.get("url") or "").strip()
     s["cfg"]["scout_budget"] = float(v["budget"])
     s["cfg"]["scout_cpm"] = max(P.MIN_CPM, float(v.get("cpm") or 0.1))
+    if v.get("warmup"):
+        s["cfg"]["warmup_h"] = float(v["warmup"])
     s["mode"] = v.get("mode") or "full"
     await c.answer("Создаю…")
     await show(c, "⏳ Собираю тексты из тарифов и создаю объявления — пару минут…", None)
@@ -249,7 +257,9 @@ async def ads_list(c: CallbackQuery):
         st = a["s"]
         ec = P._ecpm(st)
         lines.append(f"<b>#{aid}</b> {h(a['name'])}{' 🔒' if a.get('locked') else ''} · CPM {a['cpm']:g}: 👁 {st['views']} · 👆 {st['clicks']} · 💸 {money(st['spent'], cur)}"
-                     + (f" · 1000 пок. ≈ {ec:.2f}" if ec else "") + f" · 👤 {st['regs']}")
+                     + (f" · 1000 пок. ≈ {ec:.2f}" if ec else "") + f" · 👤 {st['regs']}"
+                     + (f" · 💳 {st.get('paid', 0)}" if st.get("paid") else "")
+                     + (f" · {st.get('revenue', 0):,.0f} ₽".replace(",", " ") if st.get("revenue") else ""))
         btns.append((f"#{aid} " + a["name"][:26], f"ap:c:{pid}:{k}:{aid}"))
     rows = [btns[i:i + 2] for i in range(0, min(len(btns), 40), 2)] + [[("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "📦 <b>Живые объявления автопилота</b>\n\n" + ("\n".join(lines[:60]) or "нет"), kb(*rows))
@@ -269,7 +279,8 @@ async def log_view(c: CallbackQuery):
 async def cfg_view(c: CallbackQuery):
     _, _, pid, k = c.data.split(":")
     s = await P.load(k)
-    rows = [[(f"{lab}: {P.cfg(s, n):g}", f"ap:ce:{pid}:{k}:{n}")] for n, (lab, _, _) in P.LABELS.items()]
+    rows = [[(f"{lab}: {P.cfg(s, n):g}", f"ap:wu:{pid}:{k}" if n == "warmup_h" else f"ap:ce:{pid}:{k}:{n}")]
+            for n, (lab, _, _) in P.LABELS.items()]
     auto = P.cfg(s, "autodelete")
     rows.append([(("✅" if auto else "⬜") + " Автоудаление невыгодных и пересборка", f"ap:ad:{pid}:{k}")])
     rows.append([("↩️ Стандартные правила", f"ap:cr:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
@@ -424,6 +435,8 @@ async def _ad_card(c: CallbackQuery, pid, k, aid):
             ("Показы / клики", f"{st.get('views', 0)} / {st.get('clicks', 0)}"),
             ("Потрачено", money(st.get("spent", 0), cur)),
             ("Регистрации", str(st.get("regs", 0))),
+            ("Покупки / доход", f"{st.get('paid', 0)} / {st.get('revenue', 0):,.0f} ₽".replace(",", " ")
+             + (f" · конверсия {st.get('rate', 0):g}%" if st.get("rate") else "")),
             ("Bedolaga", (f"кампания #{a['camp_id']} · ?start={a.get('param')}" if a.get("camp_id") else "—")
              + (" (удалена)" if a.get("camp_deleted") else "")),
             ("Текст", P._text(s, a["text"]) if a.get("text") is not None else "—")]
@@ -457,3 +470,37 @@ async def ad_text_pick(c: CallbackQuery):
             for i in range(0, sum(1 for x in s["texts"] if x.get("on", True)), 4)]
     rows.append([("⬅️ Назад", f"ap:c:{pid}:{k}:{aid}")])
     await show(c, f"✍️ <b>Текст для #{aid}</b>\n\n" + "\n\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:rc:"))
+async def reset_cpm(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    n = len(P.live(s))
+    if len(parts) < 5:
+        return await show(c, f"↩️ <b>Сбросить CPM на 0.10 у {n} объявлений?</b>\nПодбор цены начнётся заново: найденные "
+                             "цены и 🔒 сбросятся, статистика показов останется. Пока цена подбирается, показов может "
+                             "быть меньше.", kb([("↩️ Сбросить", f"ap:rc:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ap:v:{pid}:{k}")]))
+    await c.answer("Сбрасываю…")
+    msg = await P.reset_cpm(s, client(await prof(int(pid))))
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
+
+
+@router.callback_query(F.data.startswith("ap:wu:"))
+async def warmup_pick(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4:
+        s["cfg"]["warmup_h"] = float(parts[4])
+        P.note(s, f"⏱ Разведка до решения: {parts[4]} ч")
+        await P.save(k, s)
+        return await _view(c, int(pid), k, note=f"⏱ Решение по ботам — через {parts[4]} ч разведки")
+    cur = P.cfg(s, "warmup_h")
+    await show(c, "⏱ <b>Сколько часов разведки до решения по боту?</b>\nСтатистика собирается по интервалу проверок, "
+                  "а класс и «невыгодно» — через выбранное время.",
+               kb([((("✅ " if cur == h_ else "") + f"{h_} ч"), f"ap:wu:{pid}:{k}:{h_}") for h_ in P.WARMUPS[:4]],
+                  [((("✅ " if cur == h_ else "") + f"{h_} ч"), f"ap:wu:{pid}:{k}:{h_}") for h_ in P.WARMUPS[4:]],
+                  [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))

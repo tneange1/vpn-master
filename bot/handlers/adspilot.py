@@ -355,10 +355,39 @@ async def _texts(c: CallbackQuery, parts: list[str]):
                      f"{h(t['text'])}\n   {st}")
     rows = [[((("✅" if t.get("on", True) else "⬜") + f" №{t['id'] + 1}"), f"ap:tx:{pid}:{k}:{t['id']}") for t in s["texts"][i:i + 4]]
             for i in range(0, len(s["texts"]), 4)]
+    used = {a.get("text") for a in s["ads"].values() if a.get("state") in ("live", "retiring")}
+    junk = [t for t in s["texts"] if not t.get("on", True) and t["id"] not in used]
+    if junk:
+        rows.append([(f"🗑 Удалить выключенные ⬜ ({len(junk)})", f"ap:td:{pid}:{k}", "danger")])
     rows += [[("🔄 Пересобрать тексты из тарифов", f"ap:tt:{pid}:{k}")],
              [("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "✍️ <b>Тексты объявлений</b>\n🏆 — сейчас лучше всех приводит людей. ⬜ — выключен "
                   "(не ставится в новые объявления).\n\n" + "\n\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:td:"))
+async def texts_delete(c: CallbackQuery):
+    """Удалить выключенные тексты, которые не стоят ни в одном живом объявлении."""
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    used = {a.get("text") for a in s["ads"].values() if a.get("state") in ("live", "retiring")}
+    junk = [t for t in s["texts"] if not t.get("on", True) and t["id"] not in used]
+    if len(parts) < 5:
+        busy = sum(1 for t in s["texts"] if not t.get("on", True) and t["id"] in used)
+        return await show(c, f"🗑 <b>Удалить {len(junk)} выключенных текстов?</b>\nИх статистика пропадёт. "
+                             + (f"Ещё {busy} выключенных стоят в живых объявлениях — их не трогаю." if busy else ""),
+                          kb([("🗑 Удалить", f"ap:td:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ap:tx:{pid}:{k}")]))
+    if len(junk) >= len(s["texts"]):
+        junk = junk[:-1]  # хотя бы один текст должен остаться
+    ids = {t["id"] for t in junk}
+    s["texts"] = [t for t in s["texts"] if t["id"] not in ids]
+    if not any(t.get("on", True) for t in s["texts"]) and s["texts"]:
+        s["texts"][0]["on"] = True
+    P.note(s, f"🗑 Удалено выключенных текстов: {len(ids)}")
+    await P.save(k, s)
+    await c.answer(f"Удалено: {len(ids)}")
+    await _texts(c, ["ap", "tx", pid, k])
 
 
 @router.callback_query(F.data.startswith("ap:tt:"))

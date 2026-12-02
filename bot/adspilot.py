@@ -34,8 +34,8 @@ DEFAULTS = {
     "interval_min": 10, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
-    "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 5, "every_min": 5, "keep_topup": 1.0, "hold": 0,
+    "wave_max_h": 24, "b_cheap": 0.5, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 6, "every_min": 5, "keep_topup": 1.0, "hold": 0, "outbid_step": 0.15,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -87,6 +87,7 @@ LABELS = {
     "check_min": ("Подбор цены: проверка после первых показов, мин", 1, 1440),
     "roi_kill": ("Невыгодно: окупаемость хуже, %", -100, 0),
     "hold": ("Держать цену после первого показа (1 — да: не снижать, без новых показов — поднять)", 0, 1),
+    "outbid_step": ("Держать: перебивают (30 мин без показов) — поднять CPM на (каждый раз ещё +0.05)", 0.1, 5),
     "keep_topup": ("Рабочему боту из разведки докинуть, пока ждёт пачку, TON (0 — нет)", 0, 50),
     "topup": ("Пополнять окупающиеся пачки (1 — да, 0 — нет)", 0, 1),
     "daily_scout": ("Дневной лимит разведки, % бюджета (0 — без)", 0, 100),
@@ -220,7 +221,7 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     if budget and budget < MIN_BUDGET:
         budget = MIN_BUDGET
     pct = cfg(s, "daily_scout" if kind == "scout" else "daily_pack")
-    daily = round(budget * pct / 100, 2) if budget and pct else None
+    daily = max(MIN_BUDGET, round(budget * pct / 100, 2)) if budget and 0 < pct < 100 else None
     ad, err = None, None
     for _ in range(5):
         try:
@@ -549,8 +550,8 @@ async def unpark(s: dict, cl, aid: str, budget: float) -> bool:
         await cl.edit_ad(int(aid), cpm=max(MIN_CPM, cfg(s, "scout_cpm")))
         if budget:
             await cl.ad_budget(int(aid), budget, True)
-        pct = cfg(s, "daily_scout")
-        extra = {"daily_budget_limit": round(budget * pct / 100, 2)} if budget and pct else {}
+        pct = daily_pct(s, a)
+        extra = {"daily_budget_limit": max(MIN_BUDGET, round(budget * pct / 100, 2))} if budget and 0 < pct < 100 else {}
         try:
             await cl.edit_ad(int(aid), is_paused=False, **extra)
         except Exception:  # noqa: BLE001
@@ -643,7 +644,8 @@ async def budget_step(s: dict, cl) -> None:
         spent_all = budget and (st["spent"] >= budget * 0.95 or (a.get("remaining") is not None and a["remaining"] <= 0.01
                                                                   and st["spent"] > 0))
         enough = cfg(s, "wave_views") and (a.get("locked") or (cfg(s, "hold") and a.get("found"))) and st["views"] >= cfg(s, "wave_views")
-        if not (spent_all or enough or a.get("ladder_off") or age >= cfg(s, "wave_max_h") * 3600):
+        quick = cfg(s, "hold") and a.get("found")  # «Держать»: показ появился — цена бота найдена, сразу в пул
+        if not (spent_all or enough or quick or a.get("ladder_off") or age >= cfg(s, "wave_max_h") * 3600):
             continue
         u = a["bots"][0]
         info = s["bots"].setdefault(u, {})
@@ -844,6 +846,32 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
     return None
 
 
+def daily_pct(s: dict, a: dict) -> float:
+    """% бюджета объявления в сутки: своё у объявления, иначе общее правило разведки/пачек."""
+    if a.get("daily_pct") is not None:
+        return float(a["daily_pct"])
+    return cfg(s, "daily_scout" if a.get("kind") == "scout" else "daily_pack")
+
+
+async def apply_daily(s: dict, cl, aid: str) -> float | None:
+    """Пересчитать дневной лимит от текущего остатка (10 TON и 40% → 4 TON в день). После пополнения — тоже."""
+    a = s["ads"].get(aid)
+    if not a:
+        return None
+    pct = daily_pct(s, a)
+    try:
+        rest = float((await cl.ad(int(aid))).get("remaining_budget") or 0)
+        lim = max(MIN_BUDGET, round(rest * pct / 100, 2)) if pct and rest else None
+        if pct >= 100:
+            lim = None
+        await cl.edit_ad(int(aid), daily_budget_limit=lim)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: дневной лимит не поставился — {e}")
+        return None
+    a["daily"] = lim
+    return lim
+
+
 async def keep_alive(s: dict, cl, aid: str) -> None:
     """Рабочий бот из разведки ждёт, пока наберётся пачка: заканчиваются деньги — докинуть keep_topup TON."""
     a, amt = s["ads"].get(aid), cfg(s, "keep_topup")
@@ -860,6 +888,7 @@ async def keep_alive(s: dict, cl, aid: str) -> None:
         return
     a["kept"] = a.get("kept", 0) + 1
     a["remaining"] = (a.get("remaining") or 0) + amt
+    await apply_daily(s, cl, aid)
     note(s, f"💰 {a['name']}: рабочий, жду пачку — докинул {amt:g} TON")
 
 
@@ -870,7 +899,7 @@ async def decide(s: dict, cl) -> None:
     budget_mode = s.get("mode") == "budget"
     # 1. созревшая разведка → классы (в бюджетном режиме это делает budget_step)
     for aid, a in ([] if budget_mode else live(s, "scout")):
-        if now - a["created"] < cfg(s, "warmup_h") * 3600:
+        if now - a["created"] < cfg(s, "warmup_h") * 3600 and not (cfg(s, "hold") and a.get("found")):
             continue
         u = a["bots"][0]
         info = s["bots"].setdefault(u, {})
@@ -887,7 +916,8 @@ async def decide(s: dict, cl) -> None:
             info["bad"] = 2
             await retire(s, cl, aid, "невыгодно: " + bad)
         else:
-            info["cls"] = cls_of(s, ec)
+            info["cls"] = _cls_by_found(s, a["found"]) if cfg(s, "hold") and a.get("found") else cls_of(s, ec)
+            info["found"] = a.get("found") or info.get("found")
             note(s, f"🏷 @{u}: {CLS[info['cls']]} (1000 показов ≈ {ec:.2f}, рег. {st['regs']})")
     # 2. созревшие пачки: плохие — распустить
     for aid, a in live(s, "pack"):
@@ -933,9 +963,9 @@ async def decide(s: dict, cl) -> None:
                 money = 0.0
         return money
 
-    def _cpm(us):
+    def _cpm(us):  # «Держать»: всей пачке — самая высокая найденная цена её ботов; иначе +10% запаса
         mx = max(s["bots"][u].get("found") or s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in us)
-        return max(MIN_CPM, math.ceil(mx * 1.1 * 100) / 100)
+        return max(MIN_CPM, round(mx, 2) if cfg(s, "hold") else math.ceil(mx * 1.1 * 100) / 100)
 
     async def _moved(part, aid):
         for u in part:
@@ -982,6 +1012,8 @@ async def decide(s: dict, cl) -> None:
             if not aid:
                 break
             s["ads"][aid]["cls"] = c
+            if cfg(s, "hold"):  # пачка тоже держит цену: показы встали на 30 мин — поднимает
+                s["ads"][aid]["ladder"] = True
             note(s, f"📦 Пачка {CLS[c]} #{n} (своя кампания в Bedolaga): {len(part)}/{size} ботов, CPM {cpm:g} — "
                     + ", ".join("@" + u for u in part))
             await _moved(part, aid)
@@ -1008,6 +1040,7 @@ async def decide(s: dict, cl) -> None:
                 await cl.ad_budget(int(aid), amt, True)
                 money -= amt
                 note(s, f"💰 {a['name']}: окупается — пополнил на {amt:g}")
+                await apply_daily(s, cl, aid)
             except Exception as e:  # noqa: BLE001
                 note(s, f"⚠️ {a['name']}: не пополнилось — {e}")
     # 4. нехватка ботов → разведка из резерва
@@ -1117,9 +1150,12 @@ async def ladder(s: dict, cl) -> None:
                 continue
             if views > a.get("v_mark", 0):
                 a["v_mark"], a["t_mark"], a["good"] = views, now, cur
+                a.pop("outbid_n", None)
                 continue
             a["t_mark"] = now
-            new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "cpm_step")), 2)
+            n_ob = a.get("outbid_n", 0)  # перебивают подряд — шаг крупнее: 0.15, 0.20, 0.25…
+            a["outbid_n"] = n_ob + 1
+            new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "outbid_step") + 0.05 * n_ob), 2)
             if new <= cur:
                 note(s, f"🪜 {a['name']}: показы встали, CPM {cur:g} — потолок")
                 continue
@@ -1260,7 +1296,8 @@ async def loop(bot: Bot) -> None:
                 if not s or not s.get("on"):
                     continue
                 full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5
-                climbing = any(not a.get("locked") and not a.get("ladder_off") for _, a in live(s, "scout"))
+                climbing = any(not a.get("locked") and not a.get("ladder_off")
+                               for _, a in live(s) if a["kind"] == "scout" or a.get("ladder"))
                 if not full and not climbing:
                     continue
                 try:

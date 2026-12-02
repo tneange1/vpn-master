@@ -101,6 +101,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
          ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 бюджетный", f"ap:md:{i}")],
         [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
         [("↩️ Сбросить CPM на 0.10", f"ap:rc:{i}"), ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
+        [("📅 В день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}")],
         [("🎛 Пресет: " + (P.PRESETS[pr][0].split(" — ")[0] if pr else "свой"), f"ap:pr:{i}"), ("💱 Курс TON", f"ap:fx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("🧹 Убрать дубли", f"ap:dd:{i}"), ("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
@@ -163,8 +164,8 @@ async def start_done(event, values, ctx):
                                  f"Свободно на аккаунте: <b>{money(have, cur)}</b> → волна из <b>{min(n, len(bots))}</b> ботов "
                                  f"по {money(per, cur)}, всего волн ≈ {waves}.\n"
                                  "Каждый бот: CPM с 0.10 и вверх, пока не пойдут показы; класс — по цене, при которой пошли "
-                                 "(0.10 → 💚 бюджетный, до 2 → 💛 средний, выше → ❤️ дорогой). Потратил свой бюджет — "
-                                 "объявление выключается, деньги — на следующую волну. После всех волн — пачки по 10.\n"
+                                 "(до 0.50 → 💚 бюджетный, до 3 → 💛 средний, выше → ❤️ богатый). Потратил свой бюджет — "
+                                 "рабочий бот остаётся крутиться, невыгодный выключается. Набралось 6+ рабочих одного класса — пачка (лучше 10).\n"
                                  "Тексты — из тарифов твоего Bedolaga."
                                  + ("\n\n⚠️ Сейчас денег меньше чем на одного бота — запущу, как пополнишь." if n < 1 else ""),
                           kb([("✅ Запустить", f"ap:go!:{pid}:{k}", "success")], [("✖️ Отмена", f"ap:v:{pid}:{k}")]))
@@ -557,6 +558,35 @@ async def reset_cpm(c: CallbackQuery):
     await _view(c, int(pid), k, note=msg)
 
 
+@router.callback_query(F.data.startswith("ap:dp:"))
+async def daily_pick(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4:
+        v = float(parts[4])
+        s["cfg"]["daily_scout"] = s["cfg"]["daily_pack"] = v
+        await c.answer("Ставлю лимиты…")
+        cl = client(await prof(int(pid)))
+        n = 0
+        for aid, a in list(s["ads"].items()):
+            if a.get("state") == "live" and a.get("daily_pct") is None:
+                n += (await P.apply_daily(s, cl, aid)) is not None or not v
+        msg = (f"📅 Тратить в день {v:g}% бюджета объявления — поставил на {n} объявлений" if v
+               else "📅 Без дневного лимита — снял у всех")
+        P.note(s, msg)
+        await P.save(k, s)
+        return await _view(c, int(pid), k, note=msg)
+    cur = P.cfg(s, "daily_scout")
+    opts = [0, 20, 30, 40, 50, 70]
+    await show(c, "📅 <b>Сколько тратить в день</b>\nПроцент от бюджета каждого объявления — и разведки, и пачек.\n"
+                  "Пример: в объявлении 10 TON, 40% → не больше 4 TON в день. После пополнения лимит пересчитается.\n"
+                  "Своё значение для одного объявления — в его карточке «📅 Дневной лимит».",
+               kb([((("✅ " if cur == x else "") + (f"{x}%" if x else "без лимита")), f"ap:dp:{pid}:{k}:{x}") for x in opts[:3]],
+                  [((("✅ " if cur == x else "") + f"{x}%"), f"ap:dp:{pid}:{k}:{x}") for x in opts[3:]],
+                  [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
 @router.callback_query(F.data.startswith("ap:pr:"))
 async def preset_pick(c: CallbackQuery):
     parts = c.data.split(":")
@@ -606,16 +636,32 @@ async def daily_limit(c: CallbackQuery, state: FSMContext):
     await start_form(c, state, "ap_daily", ctx={"pid": int(pid), "k": k, "aid": aid})
 
 
-@form("ap_daily", "📅 Дневной лимит", [Field("v", "Лимит трат в день для этого объявления (0 — без лимита):", "num")])
+@form("ap_daily", "📅 Дневной лимит", [Field("v", "Лимит трат в день для этого объявления:\n"
+                                                  "• <code>40%</code> — процент от бюджета (10 TON → 4 в день, после пополнения пересчитается)\n"
+                                                  "• <code>4</code> — ровно столько TON в день\n• <code>0</code> — без лимита")])
 async def daily_done(event, values, ctx):
     s = await P.load(ctx["k"])
-    v = float(values["v"])
+    raw = str(values["v"]).strip().replace(",", ".")
+    back = kb([("⬅️ Назад", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")])
+    a = s["ads"][ctx["aid"]]
+    cl = client(await prof(ctx["pid"]))
     try:
-        await client(await prof(ctx["pid"])).edit_ad(int(ctx["aid"]), daily_budget_limit=v or None)
+        if raw.endswith("%"):
+            a["daily_pct"] = float(raw[:-1])
+            v = await P.apply_daily(s, cl, ctx["aid"])
+            txt = f"{a['daily_pct']:g}% бюджета" + (f" (сейчас {v:g} TON)" if v else "")
+        else:
+            v = float(raw)
+            if 0 < v < P.MIN_BUDGET:
+                return await say(event, "❌ Меньше 1 TON в день Telegram не даёт.", back)
+            await cl.edit_ad(int(ctx["aid"]), daily_budget_limit=v or None)
+            a["daily"], a["daily_pct"] = v or None, (None if v else 100)
+            txt = f"{v:g} TON" if v else "без лимита"
+    except ValueError:
+        return await say(event, "❌ Напиши число или процент, например <code>40%</code>.", back)
     except Exception as e:  # noqa: BLE001
-        return await say(event, f"❌ Ads: <code>{h(e)}</code>", kb([("⬅️ Назад", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")]))
-    s["ads"][ctx["aid"]]["daily"] = v or None
-    P.note(s, f"📅 #{ctx['aid']}: дневной лимит {v:g}" if v else f"📅 #{ctx['aid']}: без дневного лимита")
+        return await say(event, f"❌ Ads: <code>{h(e)}</code>", back)
+    P.note(s, f"📅 #{ctx['aid']}: в день — {txt}")
     await P.save(ctx["k"], s)
     await say(event, "✅ Дневной лимит сохранён.", kb([("⬅️ К объявлению", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")]))
 

@@ -35,14 +35,16 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 5, "every_min": 5, "keep_topup": 1.0,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 5, "every_min": 5, "keep_topup": 1.0, "hold": 0,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
 PRESETS = {
-    "fast": ("⚡ Быстрый — раз в 5 мин", {"every_min": 5, "check_min": 5, "interval_min": 5, "cpm_step": 0.1}),
-    "mid": ("🚶 Спокойный — раз в 30 мин", {"every_min": 30, "check_min": 30, "interval_min": 10, "cpm_step": 0.1}),
-    "slow": ("🐢 Экономный — раз в час", {"every_min": 60, "check_min": 60, "interval_min": 30, "cpm_step": 0.1}),
+    "hold": ("🎯 Держать — раз в 5 мин +0.10 до показа, потом стоим",
+             {"every_min": 5, "check_min": 30, "interval_min": 5, "cpm_step": 0.1, "hold": 1}),
+    "fast": ("⚡ Быстрый — раз в 5 мин", {"every_min": 5, "check_min": 5, "interval_min": 5, "cpm_step": 0.1, "hold": 0}),
+    "mid": ("🚶 Спокойный — раз в 30 мин", {"every_min": 30, "check_min": 30, "interval_min": 10, "cpm_step": 0.1, "hold": 0}),
+    "slow": ("🐢 Экономный — раз в час", {"every_min": 60, "check_min": 60, "interval_min": 30, "cpm_step": 0.1, "hold": 0}),
 }
 
 
@@ -84,6 +86,7 @@ LABELS = {
     "every_min": ("Подбор цены: проверка без показов, раз в мин (0 — 1,3,5,10…)", 0, 1440),
     "check_min": ("Подбор цены: проверка после первых показов, мин", 1, 1440),
     "roi_kill": ("Невыгодно: окупаемость хуже, %", -100, 0),
+    "hold": ("Держать цену после первого показа (1 — да: не снижать, без новых показов — поднять)", 0, 1),
     "keep_topup": ("Рабочему боту из разведки докинуть, пока ждёт пачку, TON (0 — нет)", 0, 50),
     "topup": ("Пополнять окупающиеся пачки (1 — да, 0 — нет)", 0, 1),
     "daily_scout": ("Дневной лимит разведки, % бюджета (0 — без)", 0, 100),
@@ -579,7 +582,7 @@ async def budget_step(s: dict, cl) -> None:
         age = now - (a.get("active_since") or a["created"])
         spent_all = budget and (st["spent"] >= budget * 0.95 or (a.get("remaining") is not None and a["remaining"] <= 0.01
                                                                   and st["spent"] > 0))
-        enough = cfg(s, "wave_views") and a.get("locked") and st["views"] >= cfg(s, "wave_views")
+        enough = cfg(s, "wave_views") and (a.get("locked") or (cfg(s, "hold") and a.get("found"))) and st["views"] >= cfg(s, "wave_views")
         if not (spent_all or enough or a.get("ladder_off") or age >= cfg(s, "wave_max_h") * 3600):
             continue
         u = a["bots"][0]
@@ -1044,6 +1047,28 @@ async def ladder(s: dict, cl) -> None:
             a.pop("dry_since", None)
             continue
         a.setdefault("active_since", now)
+        if views > 0 and cfg(s, "hold"):  # ---- держим: показ есть — стоим; встали показы — нас перебили, +шаг
+            if not a.get("found"):
+                a["found"], a["good"], a["v_mark"], a["t_mark"] = cur, cur, views, now
+                note(s, f"🎯 {a['name']}: первый показ при CPM {cur:g} — держу цену")
+                continue
+            if (now - a.get("t_mark", now)) / 60 < cfg(s, "check_min"):
+                continue
+            if views > a.get("v_mark", 0):
+                a["v_mark"], a["t_mark"], a["good"] = views, now, cur
+                continue
+            a["t_mark"] = now
+            new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "cpm_step")), 2)
+            if new <= cur:
+                note(s, f"🪜 {a['name']}: показы встали, CPM {cur:g} — потолок")
+                continue
+            try:
+                await cl.edit_ad(int(aid), cpm=new)
+                a["cpm"] = a["found"] = new
+                note(s, f"⚔️ {a['name']}: {cfg(s, 'check_min'):g} мин без новых показов — перебивают, CPM {cur:g} → {new:g}")
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: CPM не поднялся — {e}")
+            continue
         if views > 0:  # ---- спуск
             if not a.get("found"):
                 a["found"], a["good"], a["v_mark"], a["t_mark"] = cur, cur, views, now

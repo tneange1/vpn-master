@@ -9,6 +9,7 @@ from . import config, db
 KINDS = {
     "bot": "💾 Бэкап бота vpn-master",
     "pbak": "🗄 Бэкапы vpn-master панелей (авто)",
+    "ads": "🤖 Решения автопилота Telegram Ads",
 }
 
 

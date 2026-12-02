@@ -382,7 +382,7 @@ async def dst_menu(c: CallbackQuery, state: FSMContext):
                   [("⬅️ Назад", _BACKS.get(back, "bot") if not back.startswith("pb") else f"pb:au:{back[2:]}")]))
 
 
-_BACKS = {"bk": "bk"}
+_BACKS = {"bk": "bk", "ap": "ads"}
 
 
 @router.message(Dest.chat)

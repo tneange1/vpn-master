@@ -120,7 +120,8 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     tiers = list(p["tiers"])
     rows = [[(f"💰 {t[:28]}: {money(p['tiers'][t], cur) if p['tiers'][t] else 'задать CPM'}", f"ads:pc:{pid}:{k}:{n}")]
             for n, t in enumerate(tiers)]
-    rows.append([("🚀 Создать кампании", f"ads:pl:{pid}:{k}", "success")])
+    rows.append([("🚀 Создать кампании по 10", f"ads:pl:{pid}:{k}", "success")])
+    rows.append([("🤖 Автопилот: разведка → пачки", f"ap:v:{pid}:{k}", "primary")])
     if p.get("runs"):
         rows.append([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")])
     rows.append([("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ Пресеты", f"ads:pr:{pid}")])

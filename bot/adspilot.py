@@ -1,0 +1,440 @@
+"""🤖 Автопилот Telegram Ads для пресета: разведка → аналитика → пачки по 10 → чистка и пересборка.
+
+1. Разведка: каждый бот пресета — своё объявление (и своя кампания Bedolaga) с маленьким бюджетом.
+2. Каждые interval_min минут: показы, клики, траты, регистрации (Bedolaga) по каждому объявлению,
+   история, вклад каждого текста.
+3. Объявление «созрело» (старше warmup_h): бот классифицируется по факт. цене 1000 показов —
+   дешёвый ≤ cheap, средний ≤ mid, дорогой > mid. Невыгодный: потратил > kill_spent и 0 регистраций,
+   или регистрация дороже kill_ratio × средней; без показов — «не крутится».
+4. Хорошие боты одного класса собираются в пачки по pack_size: CPM = макс. факт. цена пачки + 10%,
+   одинаковый бюджет pack_budget, своя кампания Bedolaga, лучший текст. Их разведочные объявления
+   выключаются (остаток бюджета возвращается на аккаунт) и через 10+ минут удаляются.
+5. Пачки старше pack_warmup_h с плохими цифрами — выключаются, боты возвращаются в пул и собираются заново
+   (бот, попавший в плохие пачки 2 раза, выбывает). Нехватка ботов — разведка ботов из резерва.
+6. Ротатор: раз в rotate_h часов худшие объявления получают текст, который сейчас лучше всех приводит людей.
+"""
+import asyncio
+import json
+import logging
+import math
+import secrets
+import time
+
+from aiogram import Bot
+
+from . import adpresets as ap
+from . import bedolaga_api as bd
+from . import db
+from .tgads import AdsError
+
+log = logging.getLogger("adspilot")
+TICK = 60
+
+DEFAULTS = {
+    "interval_min": 10, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
+    "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 1.0, "pack_size": 10, "pack_budget": 10.0,
+    "rotate_h": 24, "max_scout": 100, "autodelete": 1,
+}
+LABELS = {
+    "interval_min": ("Сбор аналитики, мин", 1, 1440),
+    "warmup_h": ("Разведка до решения, ч", 1, 720),
+    "pack_warmup_h": ("Пачка до решения, ч", 1, 720),
+    "kill_spent": ("Невыгодно: потрачено без регистраций >", 0.1, 10000),
+    "kill_ratio": ("Невыгодно: регистрация дороже средней в ×", 1.1, 100),
+    "cheap": ("Дешёвые: 1000 показов до", 0.01, 10000),
+    "mid": ("Средние: 1000 показов до", 0.01, 10000),
+    "scout_budget": ("Бюджет разведки на бота", 0.1, 10000),
+    "scout_cpm": ("CPM разведки (если у группы нет своего)", 0.1, 10000),
+    "pack_size": ("Ботов в пачке", 2, 100),
+    "pack_budget": ("Бюджет пачки", 0.1, 100000),
+    "rotate_h": ("Смена текстов, раз в ч", 1, 720),
+    "max_scout": ("Макс. объявлений разведки", 1, 500),
+}
+CLS = {"cheap": "💚 дешёвые", "mid": "💛 средние", "exp": "❤️ дорогие"}
+
+TEXTS = [
+    "Быстрый VPN прямо в Telegram: подключение за минуту, без рекламы. Попробуй бесплатно — ключ придёт сразу.",
+    "YouTube, Instagram и игры без тормозов. Стабильный VPN: ключ приходит прямо в бота.",
+    "Надоели отваливающиеся VPN? Быстрые серверы, всё настраивается в боте за пару касаний.",
+    "VPN на все устройства: телефон, компьютер, телевизор. Пробный период — жми и подключайся.",
+    "Современные протоколы: VPN стабильно работает даже там, где другие отваливаются.",
+    "Пинг ниже, скорость выше: VPN для игр и стримов. Подключение в пару касаний.",
+    "Свой VPN в Telegram: выбери тариф, получи ключ и пользуйся. Оплата в рублях.",
+    "Без логов и лишних приложений: подключи VPN через бота и забудь про блокировки.",
+]
+
+
+def key(k: str) -> str:
+    return f"adspilot:{k}"
+
+
+async def load(k: str) -> dict | None:
+    raw = await db.setting(key(k))
+    try:
+        return json.loads(raw) if raw else None
+    except ValueError:
+        return None
+
+
+async def save(k: str, s: dict) -> None:
+    await db.set_setting(key(k), json.dumps(s, ensure_ascii=False))
+
+
+def new_state(pid: int, k: str, bd_id: int | None) -> dict:
+    return {"pid": pid, "k": k, "on": True, "started": time.time(), "bd": bd_id, "cfg": dict(DEFAULTS),
+            "ads": {}, "bots": {}, "texts": [{"id": i, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0,
+                                               "on": True} for i, t in enumerate(TEXTS)],
+            "log": [], "hist": {}, "last_tick": 0, "last_rotate": time.time(), "pool": []}
+
+
+def cfg(s: dict, name: str) -> float:
+    return float(s.get("cfg", {}).get(name, DEFAULTS[name]))
+
+
+def note(s: dict, line: str) -> None:
+    s.setdefault("log", []).append([int(time.time()), line])
+    s["log"] = s["log"][-300:]
+
+
+def cls_of(s: dict, ecpm: float | None) -> str | None:
+    if ecpm is None:
+        return None
+    return "cheap" if ecpm <= cfg(s, "cheap") else "mid" if ecpm <= cfg(s, "mid") else "exp"
+
+
+def live(s: dict, kind: str | None = None) -> list[tuple[str, dict]]:
+    return [(i, a) for i, a in s["ads"].items() if a.get("state") == "live" and (kind is None or a["kind"] == kind)]
+
+
+def summary(s: dict) -> dict:
+    sp = sum(a.get("s", {}).get("spent", 0) for a in s["ads"].values())
+    vw = sum(a.get("s", {}).get("views", 0) for a in s["ads"].values())
+    ck = sum(a.get("s", {}).get("clicks", 0) for a in s["ads"].values())
+    rg = sum(a.get("s", {}).get("regs", 0) for a in s["ads"].values())
+    return {"spent": sp, "views": vw, "clicks": ck, "regs": rg, "cpr": sp / rg if rg else None,
+            "scouts": len(live(s, "scout")), "packs": len(live(s, "pack")),
+            "stage": "разведка" if live(s, "scout") else ("пачки" if live(s, "pack") else "—")}
+
+
+def _text(s: dict, tid: int) -> str:
+    for t in s["texts"]:
+        if t["id"] == tid:
+            return t["text"]
+    return s["texts"][0]["text"]
+
+
+def best_text(s: dict) -> int:
+    on = [t for t in s["texts"] if t.get("on", True)]
+
+    def score(t):
+        if t["regs"] and t["spent"]:
+            return (2, t["regs"] / t["spent"])
+        if t["views"] >= 1000:
+            return (1, t["clicks"] / t["views"])
+        return (0, 0)
+    return max(on, key=score)["id"] if on else 0
+
+
+def _next_text(s: dict) -> int:
+    on = [t["id"] for t in s["texts"] if t.get("on", True)] or [0]
+    s["_ti"] = (s.get("_ti", -1) + 1) % len(on)
+    return on[s["_ti"]]
+
+
+# ------------------------------------------------------------------ создание объявлений
+async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: float, kind: str,
+                  text_id: int, uname: str | None, paused: bool = False) -> str | None:
+    b = await db.get(db.Bedolaga, s["bd"]) if s.get("bd") else None
+    camp_id, param = None, None
+    url = s.get("url")
+    if b and uname:
+        param = f"ap{s['k']}_{kind[0]}{secrets.token_hex(3)}"
+        try:
+            camp_id = (await bd.create_campaign(b, f"Ads · {name}", param)).get("id")
+        except bd.BdError as e:
+            note(s, f"❌ {name}: кампания Bedolaga — {e}")
+            return None
+        url = f"https://t.me/{uname}?start={param}"
+    if not url:
+        note(s, f"❌ {name}: нет ссылки (ни Bedolaga, ни своей)")
+        return None
+    try:
+        ad = await cl.create_ad(title=name[:128], promote_url=url, cpm=round(cpm, 2), placement="bot_banner",
+                                target={"type": "bots", "bot_ids": ["@" + x for x in bots]}, text=_text(s, text_id),
+                                initial_budget=budget or None, is_paused=True if paused else None)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"❌ {name}: Ads — {e}")
+        return None
+    aid = str(ad["ad_id"])
+    s["ads"][aid] = {"kind": kind, "name": name, "bots": bots, "cpm": round(cpm, 2), "camp_id": camp_id,
+                     "param": param, "text": text_id, "created": time.time(), "state": "live",
+                     "s": {"spent": 0.0, "views": 0, "clicks": 0, "regs": 0}}
+    return aid
+
+
+async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
+    """bots: [{"u", "cpm"}] — по объявлению на каждого."""
+    uname = None
+    if s.get("bd"):
+        b = await db.get(db.Bedolaga, s["bd"])
+        uname = await bd.bot_username(b)
+    s["uname"] = uname
+    made = []
+    for x in bots:
+        if len(live(s, "scout")) >= cfg(s, "max_scout"):
+            note(s, "⚠️ достигнут лимит объявлений разведки")
+            break
+        try:
+            await cl.bot("@" + x["u"])
+        except AdsError:
+            note(s, f"⛔️ @{x['u']}: Ads не принимает этого бота — пропускаю")
+            s["bots"].setdefault(x["u"], {})["bad"] = 9
+            continue
+        aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], x.get("cpm") or cfg(s, "scout_cpm"),
+                            cfg(s, "scout_budget"), "scout", _next_text(s), uname, paused)
+        if aid:
+            s["bots"].setdefault(x["u"], {}).update({"scout": aid})
+            made.append(aid)
+        await asyncio.sleep(0.3)
+    note(s, f"🔬 Разведка: создано объявлений — {len(made)}")
+    return made
+
+
+async def retire(s: dict, cl, aid: str, why: str) -> None:
+    """Выключить: остаток бюджета — обратно на аккаунт, пауза; удалить через 10+ минут."""
+    a = s["ads"].get(aid)
+    if not a or a.get("state") != "live":
+        return
+    try:
+        info = await cl.ad(int(aid))
+        rest = float(info.get("remaining_budget") or 0)
+        if rest > 0:
+            await cl.ad_budget(int(aid), rest, False)
+        await cl.edit_ad(int(aid), is_paused=True)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: не выключилось — {e}")
+        return
+    a["state"], a["retired"], a["why"] = "retiring", time.time(), why
+    note(s, f"⏹ {a['name']}: {why}")
+
+
+# ------------------------------------------------------------------ тик
+async def collect(s: dict, cl) -> None:
+    regs = {}
+    if s.get("bd"):
+        b = await db.get(db.Bedolaga, s["bd"])
+        if b:
+            try:
+                regs = await bd.campaigns(b)
+            except bd.BdError as e:
+                note(s, f"⚠️ Bedolaga недоступен: {e}")
+    now = int(time.time())
+    for aid, a in s["ads"].items():
+        if a.get("state") != "live":
+            continue
+        try:
+            info = await cl.ad(int(aid))
+        except AdsError as e:
+            if "NOT_FOUND" in str(e).upper() or "INVALID" in str(e).upper():
+                a["state"] = "gone"
+                note(s, f"🗑 {a['name']}: объявления больше нет в Ads")
+            continue
+        except Exception:  # noqa: BLE001
+            continue
+        new = {"spent": float(info.get("spent_budget") or 0), "views": int(info.get("views") or 0),
+               "clicks": int(info.get("clicks") or 0),
+               "regs": int((regs.get(a.get("camp_id")) or {}).get("registrations_count") or a["s"].get("regs") or 0)}
+        old = a["s"]
+        for t in s["texts"]:  # вклад текущего текста
+            if t["id"] == a.get("text"):
+                t["spent"] += max(0.0, new["spent"] - old["spent"])
+                for f in ("views", "clicks", "regs"):
+                    t[f] += max(0, new[f] - old[f])
+        a["s"] = new
+        a["status"] = info.get("status")
+        a["remaining"] = float(info.get("remaining_budget") or 0)
+        hist = s.setdefault("hist", {}).setdefault(aid, [])
+        hist.append([now, round(new["spent"], 4), new["views"], new["clicks"], new["regs"]])
+        s["hist"][aid] = hist[-150:]
+        await asyncio.sleep(0.15)
+
+
+def _ecpm(st: dict) -> float | None:
+    return st["spent"] / st["views"] * 1000 if st.get("views") else None
+
+
+def _avg_cpr(s: dict) -> float | None:
+    sp = sum(a["s"]["spent"] for a in s["ads"].values() if a["s"].get("regs"))
+    rg = sum(a["s"]["regs"] for a in s["ads"].values())
+    return sp / rg if rg else None
+
+
+def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
+    """None — ок; иначе причина «невыгодно». Порог «без регистраций» — на каждого бота объявления."""
+    if st["spent"] > cfg(s, "kill_spent") * bots and not st["regs"]:
+        return f"потрачено {st['spent']:.2f} без регистраций"
+    if st["regs"] and avg and st["spent"] / st["regs"] > cfg(s, "kill_ratio") * avg:
+        return f"регистрация {st['spent'] / st['regs']:.2f} — дороже средней {avg:.2f} в {cfg(s, 'kill_ratio'):g}+ раза"
+    return None
+
+
+async def decide(s: dict, cl) -> None:
+    now = time.time()
+    avg = _avg_cpr(s)
+    # 1. созревшая разведка → классы
+    for aid, a in live(s, "scout"):
+        if now - a["created"] < cfg(s, "warmup_h") * 3600:
+            continue
+        u = a["bots"][0]
+        info = s["bots"].setdefault(u, {})
+        if info.get("cls") or info.get("bad", 0) >= 2:
+            continue
+        st = a["s"]
+        ec = _ecpm(st)
+        info.update({"ecpm": ec, "regs": st["regs"], "spent": st["spent"], "views": st["views"], "clicks": st["clicks"]})
+        bad = _verdict(s, st, avg)
+        if not st["views"]:
+            info["bad"] = 2
+            await retire(s, cl, aid, "за время разведки не было показов — бот не крутится по такому CPM")
+        elif bad:
+            info["bad"] = 2
+            await retire(s, cl, aid, "невыгодно: " + bad)
+        else:
+            info["cls"] = cls_of(s, ec)
+            note(s, f"🏷 @{u}: {CLS[info['cls']]} (1000 показов ≈ {ec:.2f}, рег. {st['regs']})")
+    # 2. созревшие пачки: плохие — распустить
+    for aid, a in live(s, "pack"):
+        if now - a["created"] < cfg(s, "pack_warmup_h") * 3600:
+            continue
+        bad = _verdict(s, a["s"], avg, len(a["bots"]))
+        if bad and cfg(s, "autodelete"):
+            await retire(s, cl, aid, "пачка невыгодна: " + bad)
+            # слабую половину (по данным разведки) — убрать, остальных — в пул к новым ботам
+            def sc(u):
+                b = s["bots"].get(u, {})
+                return (b.get("regs") or 0) / b["spent"] if b.get("spent") else 0
+            order = sorted(a["bots"], key=sc)
+            weak = set(order[:max(1, len(order) // 2)])
+            for u in a["bots"]:
+                b = s["bots"].setdefault(u, {})
+                b["bad"] = 2 if u in weak else b.get("bad", 0) + 1
+                b.pop("pack", None)
+            note(s, "🧹 Выбыли после плохой пачки: " + ", ".join("@" + u for u in sorted(weak)))
+    # 3. пул по классам → новые пачки
+    in_pack = {u for _, a in live(s, "pack") for u in a["bots"]}
+    pool: dict[str, list[str]] = {}
+    for u, b in s["bots"].items():
+        if b.get("cls") and b.get("bad", 0) < 2 and u not in in_pack:
+            pool.setdefault(b["cls"], []).append(u)
+    scouting = bool([1 for _, a in live(s, "scout") if s["bots"].get(a["bots"][0], {}).get("cls") is None])
+    size = int(cfg(s, "pack_size"))
+    for c, us in pool.items():
+        us.sort(key=lambda u: (-(s["bots"][u].get("regs") or 0), s["bots"][u].get("ecpm") or 0))
+        while len(us) >= size or (us and not scouting):
+            part, us = us[:size], us[size:]
+            mx = max(s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in part)
+            cpm = math.ceil(mx * 1.1 * 10) / 10
+            n = sum(1 for a in s["ads"].values() if a["kind"] == "pack") + 1
+            aid = await _create(s, cl, f"📦 {CLS[c]} #{n}", part, cpm, cfg(s, "pack_budget"), "pack",
+                                best_text(s), s.get("uname"))
+            if not aid:
+                break
+            note(s, f"📦 Пачка {CLS[c]} #{n}: {len(part)} ботов, CPM {cpm:g} — " + ", ".join("@" + u for u in part))
+            for u in part:
+                s["bots"][u]["pack"] = aid
+                sc = s["bots"][u].get("scout")
+                if sc and cfg(s, "autodelete"):
+                    await retire(s, cl, sc, "бот переехал в пачку")
+    # 4. нехватка ботов → разведка из резерва
+    p = await ap.get(s["k"])
+    fresh = [r["u"] for r in (p or {}).get("reserve") or [] if r["u"] not in s["bots"]]
+    room = int(cfg(s, "max_scout")) - len(live(s, "scout"))
+    lost = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2)
+    if fresh and room > 0 and lost:
+        take = fresh[:min(room, lost, 10)]
+        for u in take:
+            s["bots"][u] = {}
+        note(s, f"🧰 Из резерва в разведку: {', '.join('@' + u for u in take)}")
+        await start_scout(s, cl, [{"u": u} for u in take], False)
+
+
+async def rotate(s: dict, cl) -> None:
+    if time.time() - s.get("last_rotate", 0) < cfg(s, "rotate_h") * 3600:
+        return
+    s["last_rotate"] = time.time()
+    best = best_text(s)
+    cand = [(i, a) for i, a in live(s) if time.time() - a["created"] > 6 * 3600 and a.get("text") != best]
+    if not cand:
+        return
+
+    def score(a):
+        st = a["s"]
+        return st["regs"] / st["spent"] if st["spent"] else 0
+    cand.sort(key=lambda x: score(x[1]))
+    for aid, a in cand[:max(1, len(cand) * 3 // 10)]:
+        try:
+            await cl.edit_ad(int(aid), text=_text(s, best))
+            note(s, f"✍️ {a['name']}: текст №{a.get('text', 0) + 1} → №{best + 1} (лучший сейчас)")
+            a["text"] = best
+        except Exception as e:  # noqa: BLE001
+            note(s, f"⚠️ {a['name']}: текст не сменился — {e}")
+        await asyncio.sleep(0.3)
+
+
+async def cleanup(s: dict, cl) -> None:
+    for aid, a in list(s["ads"].items()):
+        if a.get("state") == "retiring" and time.time() - a.get("retired", 0) > 11 * 60 and cfg(s, "autodelete"):
+            try:
+                await cl.delete_ad(int(aid))
+                a["state"] = "gone"
+            except Exception as e:  # noqa: BLE001
+                if time.time() - a.get("retired", 0) > 6 * 3600:
+                    a["state"] = "gone"
+                    note(s, f"⚠️ {a['name']}: не удалилось ({e}) — оставил на паузе")
+
+
+async def tick(s: dict, cl, force: bool = False) -> list[str]:
+    n0 = len(s.get("log", []))
+    await collect(s, cl)
+    await decide(s, cl)
+    await rotate(s, cl)
+    await cleanup(s, cl)
+    s["last_tick"] = time.time()
+    return [x[1] for x in s["log"][n0:]]
+
+
+async def loop(bot: Bot) -> None:
+    from . import dest
+    from .handlers.ads import client, prof
+    await asyncio.sleep(90)
+    while True:
+        try:
+            for k in list((await ap.all_()).keys()):
+                s = await load(k)
+                if not s or not s.get("on"):
+                    continue
+                if time.time() - s.get("last_tick", 0) < cfg(s, "interval_min") * 60 - 5:
+                    continue
+                try:
+                    cl = client(await prof(s["pid"]))
+                    lines = await tick(s, cl)
+                except Exception as e:  # noqa: BLE001
+                    log.exception("автопилот %s", k)
+                    note(s, f"⚠️ сбой тика: {e}")
+                    s["last_tick"] = time.time()
+                    lines = []
+                await save(k, s)
+                lines = [x for x in lines if not x.startswith("🏷")]
+                if lines:
+                    p = await ap.get(k)
+                    try:
+                        d = await dest.get("ads")
+                        from .ui import h
+                        await bot.send_message(d["chat"], f"🤖 <b>Автопилот Ads · {h((p or {}).get('name', k))}</b>\n"
+                                               + "\n".join(h(x) for x in lines[:30]), message_thread_id=d["thread"],
+                                               disable_notification=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+        except Exception:  # noqa: BLE001
+            log.exception("цикл автопилота")
+        await asyncio.sleep(TICK)

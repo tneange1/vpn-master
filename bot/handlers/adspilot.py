@@ -1,0 +1,293 @@
+"""Экраны 🤖 автопилота Telegram Ads (логика — bot/adspilot.py)."""
+import time
+from datetime import datetime, timezone
+
+from aiogram import F, Router
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery
+
+from .. import adpresets as ap
+from .. import adspilot as P
+from .. import dest
+from ..forms import Field, form, start_form
+from ..tgads import money
+from ..ui import Card, h, kb, say, show
+from .ads import client, prof
+from .adsbulk import _bd_choices, _cur
+
+router = Router(name="adspilot")
+
+
+def _t(ts) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%d.%m %H:%M") if ts else "—"
+
+
+@router.callback_query(F.data.regexp(r"^ap:v:\d+:\w+$"))
+async def view(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    await _view(c, int(pid), k)
+
+
+async def _view(event, pid: int, k: str, note: str | None = None):
+    p, s = await ap.get(k), await P.load(k)
+    if not p:
+        return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
+    if not s:
+        n = sum(len(g["bots"]) for g in p["groups"])
+        return await show(event, (f"{note}\n\n" if note else "") +
+                          f"🤖 <b>Автопилот · {h(p['name'])}</b>\n\n"
+                          f"1. <b>Разведка</b>: каждый из {n} ботов — своё объявление и своя метка Bedolaga, маленький бюджет.\n"
+                          "2. Каждые 10 мин — показы, клики, траты, регистрации по каждому боту.\n"
+                          "3. Через сутки бот раскладывает ботов: 💚 дешёвые (1000 показов ≤ 1), 💛 средние (≤ 3), "
+                          "❤️ дорогие; невыгодных (потратил > 3 без регистраций или регистрация вдвое дороже средней) — убирает.\n"
+                          "4. Хороших собирает в <b>пачки по 10</b> со своим CPM и одинаковым бюджетом, разведку выключает "
+                          "(остаток денег возвращается на аккаунт).\n"
+                          "5. Плохие пачки распускает и собирает заново, недостающих берёт из резерва.\n"
+                          "6. 8 текстов объявлений: раз в сутки худшие объявления получают лучший текст.\n\n"
+                          "Все цифры — в «⚙️ Правила», их можно поменять и до запуска.",
+                          kb([("🔬 Запустить разведку", f"ap:go:{pid}:{k}", "success")],
+                             [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]))
+    sm = P.summary(s)
+    cur = await _cur(pid)
+    rows = [("Состояние", ("▶️ работает" if s.get("on") else "⏸ на паузе") + f" · этап: {sm['stage']}"),
+            ("Разведка", f"{sm['scouts']} объявл."), ("Пачки", f"{sm['packs']} объявл."),
+            ("Потрачено", money(sm["spent"], cur)), ("Показы / клики", f"{sm['views']} / {sm['clicks']}"),
+            ("Регистрации", str(sm["regs"]) + (f" · {money(sm['cpr'], cur)}/рег" if sm["cpr"] else "")),
+            ("Проверка", f"каждые {P.cfg(s, 'interval_min'):g} мин · последняя {_t(s.get('last_tick'))} UTC")]
+    classes = {}
+    for b in s["bots"].values():
+        if b.get("cls") and b.get("bad", 0) < 2:
+            classes[b["cls"]] = classes.get(b["cls"], 0) + 1
+    if classes:
+        rows.append(("Классы", ", ".join(f"{P.CLS[c]}: {n}" for c, n in classes.items())))
+    bad = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2)
+    if bad:
+        rows.append(("Выбыли", str(bad)))
+    i = f"{pid}:{k}"
+    await show(event, "", kb(
+        [("⏸ Пауза автопилота" if s.get("on") else "▶️ Включить", f"ap:on:{i}"), ("🔄 Проверить сейчас", f"ap:now:{i}")],
+        [("📦 Объявления", f"ap:ads:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
+        [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
+        [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
+        [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
+        [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
+        card=Card(f"🤖 Автопилот · {p['name']}", rows, note=note))
+
+
+# ---- запуск разведки
+@router.callback_query(F.data.startswith("ap:go:"))
+async def go(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ap_start", ctx={"pid": int(pid), "k": k})
+
+
+@form("ap_start", "🔬 Разведка", [
+    Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждого бота своя метка, чтобы видеть регистрации:", "choice",
+          choices=_bd_choices),
+    Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
+    Field("budget", "Бюджет разведки на <b>каждого</b> бота (маленький, например <code>1</code>):", "num"),
+    Field("cpm", "CPM разведки для ботов, у группы которых в пресете нет своего (например <code>1</code>):", "num",
+          optional=True, default=1),
+    Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
+])
+async def start_done(event, values, ctx):
+    pid, k = ctx["pid"], ctx["k"]
+    p = await ap.get(k)
+    bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
+    cur = await _cur(pid)
+    total = float(values["budget"]) * len(bots)
+    await state_put(event.from_user.id, {"pid": pid, "k": k, "values": values, "bots": bots})
+    await show(event, f"🔬 <b>Разведка: {len(bots)} объявлений</b>\n\n"
+                      f"Бюджет: {money(values['budget'], cur)} × {len(bots)} = <b>{money(total, cur)}</b> с баланса аккаунта.\n"
+                      f"CPM: по группам пресета, где не задан — {values.get('cpm') or 1}.\n"
+                      "Создание займёт пару минут (проверка каждого бота в Ads).",
+               kb([("✅ Запустить", f"ap:go!:{pid}:{k}", "success")], [("✖️ Отмена", f"ap:v:{pid}:{k}")]))
+
+
+_PEND: dict[int, dict] = {}
+
+
+async def state_put(uid: int, d: dict) -> None:
+    _PEND[uid] = d
+
+
+@router.callback_query(F.data.startswith("ap:go!:"))
+async def go_confirm(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    job = _PEND.pop(c.from_user.id, None)
+    if not job:
+        return await c.answer("Начни заново", show_alert=True)
+    v = job["values"]
+    s = P.new_state(int(pid), k, int(v["bd"]) if v["bd"] != "url" else None)
+    s["url"] = (v.get("url") or "").strip()
+    s["cfg"]["scout_budget"] = float(v["budget"])
+    s["cfg"]["scout_cpm"] = float(v.get("cpm") or 1)
+    await c.answer("Создаю…")
+    await show(c, "⏳ Создаю объявления разведки — пару минут…", None)
+    cl = client(await prof(int(pid)))
+    try:
+        await P.start_scout(s, cl, job["bots"], v.get("start") == "pause")
+    except Exception as e:  # noqa: BLE001
+        P.note(s, f"❌ {e}")
+    s["last_tick"] = time.time()
+    await P.save(k, s)
+    await _view(c, int(pid), k, note="\n".join(x[1] for x in s["log"][-12:]))
+
+
+# ---- управление
+@router.callback_query(F.data.startswith("ap:on:"))
+async def toggle(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    s["on"] = not s.get("on")
+    P.note(s, "▶️ автопилот включён" if s["on"] else "⏸ автопилот на паузе")
+    await P.save(k, s)
+    await _view(c, int(pid), k)
+
+
+@router.callback_query(F.data.startswith("ap:now:"))
+async def now(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    await c.answer("Проверяю…")
+    lines = await P.tick(s, client(await prof(int(pid))))
+    await P.save(k, s)
+    await _view(c, int(pid), k, note="\n".join(lines[-15:]) or "Решений нет — всё в норме или ещё рано (разведка зреет).")
+
+
+@router.callback_query(F.data.startswith("ap:stop:"))
+async def stop(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) < 5:
+        return await show(c, "⛔️ <b>Остановить автопилот и выключить все его объявления?</b>\n"
+                             "Остаток бюджета вернётся на аккаунт, объявления удалятся через 10+ минут. "
+                             "Кампании в Bedolaga останутся (там история регистраций).",
+                          kb([("⛔️ Остановить всё", f"ap:stop:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ap:v:{pid}:{k}")]))
+    s = await P.load(k)
+    await c.answer("Выключаю…")
+    cl = client(await prof(int(pid)))
+    for aid, _ in P.live(s):
+        await P.retire(s, cl, aid, "остановка автопилота")
+    s["on"] = False
+    await P.save(k, s)
+    await _view(c, int(pid), k, note="⛔️ Всё выключено. Удаление объявлений — само, через 10+ минут… "
+                                     "если автопилот на паузе, нажми «🔄 Проверить сейчас» позже.")
+
+
+@router.callback_query(F.data.startswith("ap:ads:"))
+async def ads_list(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    cur = await _cur(int(pid))
+    lines, btns = [], []
+    for aid, a in sorted(P.live(s), key=lambda x: (x[1]["kind"] != "pack", x[1]["name"])):
+        st = a["s"]
+        ec = P._ecpm(st)
+        lines.append(f"{h(a['name'])} · CPM {a['cpm']:g}: 👁 {st['views']} · 👆 {st['clicks']} · 💸 {money(st['spent'], cur)}"
+                     + (f" · 1000 пок. ≈ {ec:.2f}" if ec else "") + f" · 👤 {st['regs']}")
+        btns.append((a["name"][:30], f"ads:a:{pid}:{aid}"))
+    rows = [btns[i:i + 2] for i in range(0, min(len(btns), 40), 2)] + [[("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
+    await show(c, "📦 <b>Живые объявления автопилота</b>\n\n" + ("\n".join(lines[:60]) or "нет"), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:log:"))
+async def log_view(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    lines = [f"<code>{_t(t)}</code> {h(x)}" for t, x in s.get("log", [])[-40:]]
+    await show(c, "📜 <b>Лог решений</b> (UTC)\n\n" + ("\n".join(lines) or "пусто"),
+               kb([("🔄 Обновить", f"ap:log:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+# ---- правила
+@router.callback_query(F.data.startswith("ap:cfg:"))
+async def cfg_view(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    rows = [[(f"{lab}: {P.cfg(s, n):g}", f"ap:ce:{pid}:{k}:{n}")] for n, (lab, _, _) in P.LABELS.items()]
+    auto = P.cfg(s, "autodelete")
+    rows.append([(("✅" if auto else "⬜") + " Автоудаление невыгодных и пересборка", f"ap:ad:{pid}:{k}")])
+    rows.append([("↩️ Стандартные правила", f"ap:cr:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
+    await show(c, "⚙️ <b>Правила автопилота</b>\nДеньги — в валюте аккаунта. Нажми на строку, чтобы поменять.", kb(*rows))
+
+
+@router.callback_query(F.data.startswith(("ap:ad:", "ap:cr:")))
+async def cfg_toggle(c: CallbackQuery):
+    act, pid, k = c.data.split(":")[1:4]
+    s = await P.load(k)
+    if act == "ad":
+        s["cfg"]["autodelete"] = 0 if P.cfg(s, "autodelete") else 1
+    else:
+        keep = {x: s["cfg"].get(x) for x in ("scout_budget", "scout_cpm")}
+        s["cfg"] = {**P.DEFAULTS, **{x: v for x, v in keep.items() if v}}
+    await P.save(k, s)
+    await cfg_view(c)
+
+
+@router.callback_query(F.data.startswith("ap:ce:"))
+async def cfg_edit(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k, n = c.data.split(":")
+    await start_form(c, state, "ap_cfg", ctx={"pid": int(pid), "k": k, "n": n})
+
+
+@form("ap_cfg", "⚙️ Правило", [Field("v", "Новое значение (число):", "num")])
+async def cfg_done(event, values, ctx):
+    s = await P.load(ctx["k"])
+    lab, lo, hi = P.LABELS[ctx["n"]]
+    v = float(values["v"])
+    if not lo <= v <= hi:
+        return await say(event, f"❌ Нужно от {lo:g} до {hi:g}.", kb([("⬅️ Правила", f"ap:cfg:{ctx['pid']}:{ctx['k']}")]))
+    s["cfg"][ctx["n"]] = v
+    P.note(s, f"⚙️ {lab}: {v:g}")
+    await P.save(ctx["k"], s)
+    await say(event, f"✅ {h(lab)}: {v:g}", kb([("⬅️ Правила", f"ap:cfg:{ctx['pid']}:{ctx['k']}")]))
+
+
+# ---- тексты
+@router.callback_query(F.data.startswith("ap:tx:"))
+async def texts(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4:  # вкл/выкл текста
+        tid = int(parts[4])
+        for t in s["texts"]:
+            if t["id"] == tid:
+                t["on"] = not t.get("on", True)
+        if not any(t.get("on", True) for t in s["texts"]):
+            s["texts"][0]["on"] = True
+        await P.save(k, s)
+    best = P.best_text(s)
+    lines = []
+    for t in s["texts"]:
+        st = f"👁 {t['views']} · 👆 {t['clicks']} · 👤 {t['regs']} · 💸 {t['spent']:.2f}"
+        lines.append(f"{'🏆' if t['id'] == best else ('✅' if t.get('on', True) else '⬜')} <b>№{t['id'] + 1}</b> "
+                     f"{h(t['text'])}\n   {st}")
+    rows = [[((("✅" if t.get("on", True) else "⬜") + f" №{t['id'] + 1}"), f"ap:tx:{pid}:{k}:{t['id']}") for t in s["texts"][i:i + 4]]
+            for i in range(0, len(s["texts"]), 4)]
+    rows += [[("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
+    await show(c, "✍️ <b>Тексты объявлений</b>\n🏆 — сейчас лучше всех приводит людей. ⬜ — выключен "
+                  "(не ставится в новые объявления).\n\n" + "\n\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:ta:"))
+async def text_add(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ap_text", ctx={"pid": int(pid), "k": k})
+
+
+@form("ap_text", "✍️ Свой текст", [Field("t", "Текст объявления — до 160 символов:", "raw")])
+async def text_done(event, values, ctx):
+    t = (values.get("t") or "").strip()
+    if not 1 <= len(t) <= 160:
+        return await say(event, f"❌ {len(t)} символов, нужно 1–160.", kb([("🔁 Ещё раз", f"ap:ta:{ctx['pid']}:{ctx['k']}")]))
+    s = await P.load(ctx["k"])
+    if not s:
+        return await say(event, "Сначала запусти автопилот.", kb([("⬅️ Назад", f"ap:v:{ctx['pid']}:{ctx['k']}")]))
+    s["texts"].append({"id": max(x["id"] for x in s["texts"]) + 1, "text": t, "spent": 0.0, "views": 0,
+                       "clicks": 0, "regs": 0, "on": True})
+    await P.save(ctx["k"], s)
+    await say(event, "✅ Текст добавлен — пойдёт в новые объявления и в ротацию.",
+              kb([("✍️ Тексты", f"ap:tx:{ctx['pid']}:{ctx['k']}")]))
+

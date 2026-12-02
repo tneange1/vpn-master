@@ -333,7 +333,10 @@ async def ads_del(c: CallbackQuery):
 async def ads_del_go(c: CallbackQuery):
     _, _, pid, aid = c.data.split(":")
     await client(await prof(pid)).delete_ad(int(aid))
-    await show(c, f"✅ Объявление #{aid} удалено.", kb([("⬅️ К объявлениям", f"ads:l:{pid}:0")]))
+    from .. import adspilot
+    await adspilot.on_manual_delete(int(pid), int(aid))
+    await show(c, f"✅ Объявление #{aid} удалено (и его кампания в Bedolaga, если была; статистика осталась в автопилоте).",
+               kb([("⬅️ К объявлениям", f"ads:l:{pid}:0")]))
 
 
 # ---- бюджет объявления

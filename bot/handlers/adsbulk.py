@@ -123,6 +123,11 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}")])
     rows.append([("🚀 Создать кампании по 10", f"ads:pl:{pid}:{k}", "success")])
     rows.append([("🤖 Автопилот: разведка → пачки", f"ap:v:{pid}:{k}", "primary")])
+    from .. import adspilot as P
+    st = await P.load(k)
+    if st:
+        rows.append([("Автопилот: " + P.MODES.get(st.get("mode", "full"), "") + " → переключить на "
+                      + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"), f"ap:md:{pid}:{k}:p")])
     if p.get("runs"):
         rows.append([("📊 Результаты", f"ads:prs:{pid}:{k}", "primary")])
     rows.append([("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")])

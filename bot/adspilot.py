@@ -34,7 +34,7 @@ DEFAULTS = {
     "interval_min": 10, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
-    "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 2.0, "wave_views": 2000,
+    "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
 }
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
 MIN_BUDGET = 1.0     # бюджет объявления после пополнения — не меньше 1
@@ -57,10 +57,11 @@ LABELS = {
     "max_scout": ("Макс. объявлений разведки", 1, 500),
     "wave_max_h": ("Бюджетный: макс. часов на бота в волне", 1, 720),
     "wave_views": ("Бюджетный: хватит показов на бота (0 — тратить весь бюджет)", 0, 10000000),
-    "b_cheap": ("Бюджетный: «бюджетные» — показы при CPM до", 0.1, 10000),
-    "b_mid": ("Бюджетный: «средние» — показы при CPM до", 0.1, 10000),
+    "b_cheap": ("💚 Бюджетные — показы при CPM до", 0.1, 10000),
+    "b_mid": ("💛 Средние — показы при CPM до (выше — ❤️ богатые)", 0.1, 10000),
+    "check_min": ("Подбор цены: проверка после первых показов, мин", 1, 1440),
 }
-CLS = {"cheap": "💚 дешёвые", "mid": "💛 средние", "exp": "❤️ дорогие"}
+CLS = {"cheap": "💚 бюджетные", "mid": "💛 средние", "exp": "❤️ богатые"}
 MODES = {"full": "🚀 полный", "budget": "💰 бюджетный"}
 
 TEXTS = [  # спокойный тон, без «Telegram», превосходных степеней и восклицаний — так проходит модерация
@@ -254,6 +255,145 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
     return made
 
 
+# ------------------------------------------------------------------ удаление, синхронизация, режимы
+async def ad_gone(s: dict, aid: str, why: str) -> None:
+    """Объявления больше нет в Ads: статистика остаётся здесь, кампания в Bedolaga удаляется."""
+    a = s["ads"].get(aid)
+    if not a or a.get("state") == "gone":
+        return
+    a["state"], a["gone_at"], a["why"] = "gone", time.time(), a.get("why") or why
+    if a.get("camp_id") and s.get("bd") and not a.get("camp_deleted"):
+        b = await db.get(db.Bedolaga, s["bd"])
+        try:
+            regs = (await bd.campaigns(b)).get(a["camp_id"], {}).get("registrations_count")
+            if regs is not None:
+                a["s"]["regs"] = max(a["s"].get("regs", 0), int(regs))
+            await bd.delete_campaign(b, a["camp_id"])
+            a["camp_deleted"] = True
+        except bd.BdError as e:
+            note(s, f"⚠️ {a['name']}: кампанию Bedolaga не удалил — {e}")
+            return
+    note(s, f"🗑 {a['name']}: {why} — кампания Bedolaga удалена, статистика сохранена (👤 {a['s'].get('regs', 0)})")
+
+
+async def on_manual_delete(pid: int, aid: int) -> None:
+    """Объявление удалили кнопкой в боте (не автопилотом) — убрать и кампанию Bedolaga."""
+    for k in list((await ap.all_()).keys()):
+        st = await load(k)
+        if st and st.get("pid") == pid and str(aid) in st["ads"]:
+            await ad_gone(st, str(aid), "удалено вручную")
+            await save(k, st)
+        p = await ap.get(k)
+        for r in (p or {}).get("runs") or []:
+            if r.get("ad_id") == aid and r.get("camp_id") and not r.get("camp_deleted"):
+                b = await db.get(db.Bedolaga, int((p.get("launch") or {}).get("bd") or 0) or 0)
+                if b:
+                    try:
+                        await bd.delete_campaign(b, r["camp_id"])
+                        r["camp_deleted"] = True
+                        await ap.save(k, p)
+                    except bd.BdError:
+                        pass
+
+
+async def sync(s: dict, cl) -> str:
+    """Все объявления аккаунта Ads ↔ боты пресета ↔ кампании Bedolaga (по start-метке в ссылке)."""
+    import re
+    p = await ap.get(s["k"]) or {}
+    mine = {b["u"].lower(): b["u"] for g in p.get("groups") or [] for b in g["bots"]}
+    mine.update({r["u"].lower(): r["u"] for r in p.get("reserve") or []})
+    mine.update({u.lower(): u for u in s["bots"]})
+    ads, off = [], None
+    while True:
+        r = await cl.ads(offset=off, limit=100, target=True)
+        ads += r.get("ads") or []
+        off = r.get("next_offset")
+        if not off or not r.get("ads"):
+            break
+    camps = {}
+    if s.get("bd"):
+        try:
+            camps = {c["start_parameter"]: c for c in (await bd.campaigns(await db.get(db.Bedolaga, s["bd"]))).values()}
+        except bd.BdError as e:
+            note(s, f"⚠️ синхронизация: Bedolaga недоступен — {e}")
+    seen, new, upd = set(), 0, 0
+    for ad in ads:
+        aid = str(ad["ad_id"])
+        seen.add(aid)
+        t = ad.get("target") or {}
+        bots = [x.get("username") for x in t.get("bots") or [] if x.get("username")]
+        ours = [mine[u.lower()] for u in bots if u.lower() in mine]
+        m = re.search(r"[?&]start=([\w-]+)", ad.get("promote_url") or "")
+        param = m.group(1) if m else None
+        camp = camps.get(param) if param else None
+        text = ad.get("text") or ""
+        tid = next((x["id"] for x in s["texts"] if x["text"] == text), None)
+        if tid is None and text:
+            tid = max(x["id"] for x in s["texts"]) + 1
+            s["texts"].append({"id": tid, "text": text, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0,
+                               "on": False, "src": "ads"})
+        a = s["ads"].get(aid)
+        if a:
+            a.update({"cpm": float(ad.get("cpm") or a["cpm"]), "text": tid if tid is not None else a.get("text"),
+                      "status": ad.get("status")})
+            if camp and not a.get("camp_id"):
+                a["camp_id"], a["param"] = camp["id"], param
+            upd += 1
+            continue
+        if not ours:
+            continue
+        kind = "scout" if len(bots) == 1 else "pack"
+        s["ads"][aid] = {"kind": kind, "name": ad.get("title") or ("🔬 @" + ours[0]), "bots": ours,
+                         "cpm": float(ad.get("cpm") or 0), "camp_id": camp["id"] if camp else None, "param": param,
+                         "text": tid, "created": float(ad.get("created_date") or time.time()), "state": "live",
+                         "status": ad.get("status"), "adopted": True,
+                         "s": {"spent": float(ad.get("spent_budget") or 0), "views": int(ad.get("views") or 0),
+                               "clicks": int(ad.get("clicks") or 0),
+                               "regs": int((camp or {}).get("registrations_count") or 0)}}
+        if kind == "scout":
+            s["bots"].setdefault(ours[0], {})["scout"] = aid
+        new += 1
+    gone = 0
+    for aid, a in list(s["ads"].items()):
+        if a.get("state") in ("live", "retiring") and aid not in seen:
+            await ad_gone(s, aid, "нет в кабинете Ads")
+            gone += 1
+    msg = f"🔄 Синхронизация: объявлений в Ads {len(ads)}, привязано новых {new}, обновлено {upd}, удалённых {gone}"
+    note(s, msg)
+    return msg
+
+
+def preset_bots(p: dict) -> list[str]:
+    return [b["u"] for g in p.get("groups") or [] for b in g["bots"]]
+
+
+async def switch_mode(s: dict, cl, mode: str) -> str:
+    p = await ap.get(s["k"]) or {}
+    tested = {u for u, b in s["bots"].items() if b.get("cls") or b.get("bad", 0) >= 2}
+    if mode == "budget":
+        live_sc = [aid for aid, a in live(s, "scout") if a["bots"][0] not in tested]
+        running = {s["ads"][x]["bots"][0] for x in live_sc} | {u for _, a in live(s, "pack") for u in a["bots"]}
+        untouched = [u for u in preset_bots(p) + list(s["bots"]) + list(s.get("queue") or [])
+                     if u not in tested and u not in running and s["bots"].get(u, {}).get("bad", 0) < 9]
+        s.update({"mode": "budget", "wave_ads": live_sc, "queue": list(dict.fromkeys(untouched)),
+                  "total_bots": len(tested) + len(live_sc) + len(set(untouched)), "checked": len(tested),
+                  "wave": s.get("wave") or (1 if live_sc else 0)})
+        msg = f"💰 Режим: бюджетный. Идёт проверка {len(live_sc)}, в очереди волн {len(s['queue'])}, проверено {len(tested)}"
+    else:
+        s["mode"] = "full"
+        q = list(s.get("queue") or [])
+        msg = "🚀 Режим: полный."
+        if q:
+            made = await start_scout(s, cl, [{"u": u} for u in q], False)
+            if made:
+                s["queue"] = [u for u in q if not s["bots"].get(u, {}).get("scout")]
+                msg += f" Очередь запущена разом: {len(made)} объявлений."
+            else:
+                msg += f" Очередь ({len(q)}) не запустил — не хватает денег, попробую при следующей проверке."
+    note(s, msg)
+    return msg
+
+
 # ------------------------------------------------------------------ 💰 бюджетный режим: волны под баланс
 def _cls_by_found(s: dict, found: float) -> str:
     return "cheap" if found <= cfg(s, "b_cheap") + 1e-9 else "mid" if found <= cfg(s, "b_mid") else "exp"
@@ -284,7 +424,7 @@ async def budget_step(s: dict, cl) -> None:
         age = now - (a.get("active_since") or a["created"])
         spent_all = budget and (st["spent"] >= budget * 0.95 or (a.get("remaining") is not None and a["remaining"] <= 0.01
                                                                   and st["spent"] > 0))
-        enough = cfg(s, "wave_views") and a.get("found") and st["views"] >= cfg(s, "wave_views")
+        enough = cfg(s, "wave_views") and a.get("locked") and st["views"] >= cfg(s, "wave_views")
         if not (spent_all or enough or a.get("ladder_off") or age >= cfg(s, "wave_max_h") * 3600):
             continue
         u = a["bots"][0]
@@ -391,15 +531,14 @@ async def collect(s: dict, cl) -> None:
             except bd.BdError as e:
                 note(s, f"⚠️ Bedolaga недоступен: {e}")
     now = int(time.time())
-    for aid, a in s["ads"].items():
+    for aid, a in list(s["ads"].items()):
         if a.get("state") != "live":
             continue
         try:
             info = await cl.ad(int(aid))
         except AdsError as e:
-            if "NOT_FOUND" in str(e).upper() or "INVALID" in str(e).upper():
-                a["state"] = "gone"
-                note(s, f"🗑 {a['name']}: объявления больше нет в Ads")
+            if "NOT_FOUND" in str(e).upper():
+                await ad_gone(s, aid, "объявления больше нет в Ads")
             continue
         except Exception:  # noqa: BLE001
             continue
@@ -515,10 +654,10 @@ async def decide(s: dict, cl) -> None:
             if not pb:
                 note(s, f"💸 На пачку {CLS[c]} #{n} не хватило денег ({money:g}) — создаю без бюджета, пополни её сам")
             money -= pb
-            aid = await _create(s, cl, f"📦 {CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s), s.get("uname"))
+            aid = await _create(s, cl, f"{CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s), s.get("uname"))
             if not aid:
                 break
-            note(s, f"📦 Пачка {CLS[c]} #{n}: {len(part)} ботов, CPM {cpm:g} — " + ", ".join("@" + u for u in part))
+            note(s, f"📦 Пачка {CLS[c]} #{n} (своя кампания в Bedolaga): {len(part)} ботов, CPM {cpm:g} — " + ", ".join("@" + u for u in part))
             for u in part:
                 s["bots"][u]["pack"] = aid
                 sc = s["bots"][u].get("scout")
@@ -529,6 +668,11 @@ async def decide(s: dict, cl) -> None:
     fresh = [r["u"] for r in (p or {}).get("reserve") or [] if r["u"] not in s["bots"]]
     room = int(cfg(s, "max_scout")) - len(live(s, "scout"))
     lost = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2)
+    if not budget_mode and s.get("queue") and time.time() - s.get("queue_try", 0) > 3600:
+        s["queue_try"] = time.time()
+        made = await start_scout(s, cl, [{"u": u} for u in s["queue"]], False)
+        if made:
+            s["queue"] = [u for u in s["queue"] if not s["bots"].get(u, {}).get("scout")]
     if budget_mode:
         if fresh and lost and not s.get("reserve_queued"):
             s["queue"] = (s.get("queue") or []) + fresh[:lost]
@@ -546,33 +690,75 @@ async def decide(s: dict, cl) -> None:
         await start_scout(s, cl, [{"u": u} for u in take], False)
 
 
+def _step_up(s: dict, a: dict, now: float) -> float:
+    """+0.10 на проверке без показов; 30+ мин подряд без показов — 0.15, 60+ — 0.20, 90+ — 0.30."""
+    base = cfg(s, "cpm_step")
+    dry = (now - a.get("dry_since", now)) / 60
+    return base * (3 if dry >= 90 else 2 if dry >= 60 else 1.5 if dry >= 30 else 1)
+
+
 async def ladder(s: dict, cl) -> None:
-    """Подбор цены разведки: объявление работает (active, есть бюджет), а показов нет — на чекпоинтах
-    1, 3, 5, 10, 15, 20, 30, 45, 60 мин (дальше каждые 30) поднимаем CPM на шаг, до потолка.
-    Первые показы — цена найдена, лестница стоп."""
+    """Подбор цены разведки.
+    Вверх: объявление активно, показов нет — на 1, 3, 5, 10, 15, 20, 30, 45, 60 мин (дальше каждые 30)
+    CPM + шаг (шаг растёт, если показов нет 30+ мин).
+    Вниз: показы пошли — раз в check_min минут CPM − 0.10, пока показы идут; пропали — возвращаем
+    последнюю рабочую цену и фиксируем её (это и есть цена бота)."""
     now = time.time()
     for aid, a in live(s, "scout"):
-        if a.get("found") or a.get("ladder_off"):
+        if a.get("locked") or a.get("ladder_off"):
             continue
         try:
             info = await cl.ad(int(aid))
         except Exception:  # noqa: BLE001
             continue
         views = int(info.get("views") or 0)
-        if views > 0:
-            a["found"] = float(info.get("cpm") or a["cpm"])
-            note(s, f"🎯 {a['name']}: показы пошли при CPM {a['found']:g}")
-            continue
+        cur = float(info.get("cpm") or a["cpm"])
         if info.get("is_paused") or info.get("status") != "active" or float(info.get("remaining_budget") or 0) <= 0:
             a.pop("active_since", None)  # модерация/пауза/нет денег — время не считаем
             continue
         a.setdefault("active_since", now)
+        if views > 0:  # ---- спуск
+            if not a.get("found"):
+                a["found"], a["good"], a["v_mark"], a["t_mark"] = cur, cur, views, now
+                note(s, f"🎯 {a['name']}: показы пошли при CPM {cur:g} — пробую дешевле")
+                if cur <= MIN_CPM + 1e-9:
+                    a["locked"] = True
+                continue
+            if (now - a.get("t_mark", now)) / 60 < cfg(s, "check_min"):
+                continue
+            grew = views > a.get("v_mark", 0)
+            a["v_mark"], a["t_mark"] = views, now
+            if grew:
+                a["good"] = a["found"] = cur
+                new = round(max(MIN_CPM, cur - cfg(s, "cpm_step")), 2)
+                if new >= cur:
+                    a["locked"] = True
+                    note(s, f"🔒 {a['name']}: цена {cur:g} — минимум Telegram, показы идут")
+                    continue
+                try:
+                    await cl.edit_ad(int(aid), cpm=new)
+                    a["cpm"] = new
+                    note(s, f"🪜 {a['name']}: показы идут → CPM {cur:g} → {new:g}")
+                except Exception as e:  # noqa: BLE001
+                    note(s, f"⚠️ {a['name']}: CPM не снизился — {e}")
+            else:
+                good = a.get("good") or cur
+                if good != cur:
+                    try:
+                        await cl.edit_ad(int(aid), cpm=good)
+                        a["cpm"] = good
+                    except Exception:  # noqa: BLE001
+                        pass
+                a["found"], a["locked"] = good, True
+                note(s, f"🔒 {a['name']}: показы встали — цена бота {good:g}")
+            continue
+        # ---- подъём
+        a.setdefault("dry_since", a["active_since"])
         i = a.get("ladder_i", 0)
         due = LADDER[i] if i < len(LADDER) else LADDER[-1] + 30 * (i - len(LADDER) + 1)
         if (now - a["active_since"]) / 60 < due:
             continue
-        cur = float(info.get("cpm") or a["cpm"])
-        new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "cpm_step")), 2)
+        new = round(min(cfg(s, "cpm_max"), cur + _step_up(s, a, now)), 2)
         a["ladder_i"] = i + 1
         if new <= cur:
             a["ladder_off"] = True
@@ -615,7 +801,7 @@ async def cleanup(s: dict, cl) -> None:
         if a.get("state") == "retiring" and time.time() - a.get("retired", 0) > 11 * 60 and cfg(s, "autodelete"):
             try:
                 await cl.delete_ad(int(aid))
-                a["state"] = "gone"
+                await ad_gone(s, aid, a.get("why") or "удалено автопилотом")
             except Exception as e:  # noqa: BLE001
                 if time.time() - a.get("retired", 0) > 6 * 3600:
                     a["state"] = "gone"
@@ -645,7 +831,7 @@ async def loop(bot: Bot) -> None:
                 if not s or not s.get("on"):
                     continue
                 full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5
-                climbing = any(not a.get("found") and not a.get("ladder_off") for _, a in live(s, "scout"))
+                climbing = any(not a.get("locked") and not a.get("ladder_off") for _, a in live(s, "scout"))
                 if not full and not climbing:
                     continue
                 try:

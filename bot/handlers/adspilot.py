@@ -82,6 +82,8 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     await show(event, "", kb(
         [("⏸ Пауза автопилота" if s.get("on") else "▶️ Включить", f"ap:on:{i}"), ("🔄 Проверить сейчас", f"ap:now:{i}")],
         [("📦 Объявления", f"ap:ads:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
+        [("🔄 Синхронизировать с Ads", f"ap:sy:{i}"),
+         ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 бюджетный", f"ap:md:{i}")],
         [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
@@ -246,9 +248,9 @@ async def ads_list(c: CallbackQuery):
     for aid, a in sorted(P.live(s), key=lambda x: (x[1]["kind"] != "pack", x[1]["name"])):
         st = a["s"]
         ec = P._ecpm(st)
-        lines.append(f"{h(a['name'])} · CPM {a['cpm']:g}: 👁 {st['views']} · 👆 {st['clicks']} · 💸 {money(st['spent'], cur)}"
+        lines.append(f"<b>#{aid}</b> {h(a['name'])}{' 🔒' if a.get('locked') else ''} · CPM {a['cpm']:g}: 👁 {st['views']} · 👆 {st['clicks']} · 💸 {money(st['spent'], cur)}"
                      + (f" · 1000 пок. ≈ {ec:.2f}" if ec else "") + f" · 👤 {st['regs']}")
-        btns.append((a["name"][:30], f"ads:a:{pid}:{aid}"))
+        btns.append((f"#{aid} " + a["name"][:26], f"ap:c:{pid}:{k}:{aid}"))
     rows = [btns[i:i + 2] for i in range(0, min(len(btns), 40), 2)] + [[("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "📦 <b>Живые объявления автопилота</b>\n\n" + ("\n".join(lines[:60]) or "нет"), kb(*rows))
 
@@ -309,7 +311,10 @@ async def cfg_done(event, values, ctx):
 # ---- тексты
 @router.callback_query(F.data.startswith("ap:tx:"))
 async def texts(c: CallbackQuery):
-    parts = c.data.split(":")
+    await _texts(c, c.data.split(":"))
+
+
+async def _texts(c: CallbackQuery, parts: list[str]):
     pid, k = parts[2], parts[3]
     s = await P.load(k)
     if len(parts) > 4:  # вкл/выкл текста
@@ -345,8 +350,7 @@ async def texts_from_tariffs(c: CallbackQuery):
         msg = f"❌ {e}"
     await P.save(k, s)
     await c.answer(msg[:190], show_alert=True)
-    c.data = f"ap:tx:{pid}:{k}"
-    await texts(c)
+    await _texts(c, ["ap", "tx", pid, k])
 
 
 @router.callback_query(F.data.startswith("ap:ta:"))
@@ -369,3 +373,87 @@ async def text_done(event, values, ctx):
     await say(event, "✅ Текст добавлен — пойдёт в новые объявления и в ротацию.",
               kb([("✍️ Тексты", f"ap:tx:{ctx['pid']}:{ctx['k']}")]))
 
+
+
+# ---- синхронизация и режим
+@router.callback_query(F.data.startswith("ap:sy:"))
+async def sync_now(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    try:
+        msg = await P.sync(s, client(await prof(int(pid))))
+    except Exception as e:  # noqa: BLE001
+        msg = f"❌ синхронизация: {e}"
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
+
+
+@router.callback_query(F.data.startswith("ap:md:"))
+async def mode_switch(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    new = "full" if s.get("mode") == "budget" else "budget"
+    msg = await P.switch_mode(s, client(await prof(int(pid))), new)
+    await P.save(k, s)
+    if len(parts) > 4:  # из карточки пресета
+        from .adsbulk import _view as preset_view
+        return await preset_view(c, int(pid), k, note=msg)
+    await _view(c, int(pid), k, note=msg)
+
+
+# ---- карточка объявления автопилота: бот(ы), текст, кампания Bedolaga
+@router.callback_query(F.data.startswith("ap:c:"))
+async def ad_card(c: CallbackQuery):
+    _, _, pid, k, aid = c.data.split(":")
+    await _ad_card(c, pid, k, aid)
+
+
+async def _ad_card(c: CallbackQuery, pid, k, aid):
+    s = await P.load(k)
+    a = s["ads"].get(aid)
+    if not a:
+        return await c.answer("Нет такого объявления", show_alert=True)
+    cur = await _cur(int(pid))
+    st = a["s"]
+    rows = [("Объявление", f"#{aid} · {'пачка' if a['kind'] == 'pack' else 'разведка'}"),
+            ("Боты", ", ".join("@" + u for u in a["bots"])[:300]),
+            ("Состояние", {"live": "🟢 работает", "retiring": "⏹ выключается", "gone": "🗑 удалено"}.get(a.get("state"), "?")
+             + (f" · {a.get('status')}" if a.get("status") else "")),
+            ("CPM", f"{a['cpm']:g}" + (f" · цена бота {a['found']:g}" if a.get("found") else "") + (" 🔒" if a.get("locked") else "")),
+            ("Показы / клики", f"{st.get('views', 0)} / {st.get('clicks', 0)}"),
+            ("Потрачено", money(st.get("spent", 0), cur)),
+            ("Регистрации", str(st.get("regs", 0))),
+            ("Bedolaga", (f"кампания #{a['camp_id']} · ?start={a.get('param')}" if a.get("camp_id") else "—")
+             + (" (удалена)" if a.get("camp_deleted") else "")),
+            ("Текст", P._text(s, a["text"]) if a.get("text") is not None else "—")]
+    btns = []
+    if a.get("state") == "live":
+        btns.append([("✍️ Сменить текст", f"ap:ct:{pid}:{k}:{aid}"), ("📢 В кабинете", f"ads:a:{pid}:{aid}")])
+    btns.append([("⬅️ Объявления", f"ap:ads:{pid}:{k}")])
+    await show(c, "", kb(*btns), card=Card(f"📢 #{aid} {a['name']}", rows))
+
+
+@router.callback_query(F.data.startswith("ap:ct:"))
+async def ad_text_pick(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k, aid = parts[2], parts[3], parts[4]
+    s = await P.load(k)
+    if len(parts) > 5:
+        tid = int(parts[5])
+        try:
+            await client(await prof(int(pid))).edit_ad(int(aid), text=P._text(s, tid))
+        except Exception as e:  # noqa: BLE001
+            return await c.answer(f"Ads: {e}"[:190], show_alert=True)
+        s["ads"][aid]["text"] = tid
+        P.note(s, f"✍️ #{aid}: текст №{tid + 1} (вручную)")
+        await P.save(k, s)
+        await c.answer("Текст сменён — объявление может уйти на модерацию", show_alert=True)
+        return await _ad_card(c, pid, k, aid)
+    best = P.best_text(s)
+    lines = [f"{'🏆' if t['id'] == best else '•'} <b>№{t['id'] + 1}</b> {h(t['text'])}" for t in s["texts"] if t.get("on", True)]
+    rows = [[(f"№{t['id'] + 1}" + (" 🏆" if t["id"] == best else ""), f"ap:ct:{pid}:{k}:{aid}:{t['id']}")
+             for t in [x for x in s["texts"] if x.get("on", True)][i:i + 4]]
+            for i in range(0, sum(1 for x in s["texts"] if x.get("on", True)), 4)]
+    rows.append([("⬅️ Назад", f"ap:c:{pid}:{k}:{aid}")])
+    await show(c, f"✍️ <b>Текст для #{aid}</b>\n\n" + "\n\n".join(lines), kb(*rows))

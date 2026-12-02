@@ -35,9 +35,28 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 6,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 5, "every_min": 5, "keep_topup": 1.0,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
+# Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
+PRESETS = {
+    "fast": ("⚡ Быстрый — раз в 5 мин", {"every_min": 5, "check_min": 5, "interval_min": 5, "cpm_step": 0.1}),
+    "mid": ("🚶 Спокойный — раз в 30 мин", {"every_min": 30, "check_min": 30, "interval_min": 10, "cpm_step": 0.1}),
+    "slow": ("🐢 Экономный — раз в час", {"every_min": 60, "check_min": 60, "interval_min": 30, "cpm_step": 0.1}),
+}
+
+
+def preset_of(s: dict) -> str | None:
+    for k, (_, v) in PRESETS.items():
+        if all(cfg(s, x) == y for x, y in v.items()):
+            return k
+    return None
+
+
+def apply_preset(s: dict, k: str) -> str:
+    s["cfg"].update(PRESETS[k][1])
+    note(s, f"🎛 Пресет: {PRESETS[k][0]}")
+    return PRESETS[k][0]
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
 MIN_BUDGET = 1.0     # бюджет объявления после пополнения — не меньше 1
 LADDER = [1, 3, 5, 10, 15, 20, 30, 45, 60]  # минуты активной работы: нет показов → CPM + шаг; дальше — каждые 30 мин
@@ -62,8 +81,10 @@ LABELS = {
     "wave_views": ("Бюджетный: хватит показов на бота (0 — тратить весь бюджет)", 0, 10000000),
     "b_cheap": ("💚 Бюджетные — показы при CPM до", 0.1, 10000),
     "b_mid": ("💛 Средние — показы при CPM до (выше — ❤️ богатые)", 0.1, 10000),
+    "every_min": ("Подбор цены: проверка без показов, раз в мин (0 — 1,3,5,10…)", 0, 1440),
     "check_min": ("Подбор цены: проверка после первых показов, мин", 1, 1440),
     "roi_kill": ("Невыгодно: окупаемость хуже, %", -100, 0),
+    "keep_topup": ("Рабочему боту из разведки докинуть, пока ждёт пачку, TON (0 — нет)", 0, 50),
     "topup": ("Пополнять окупающиеся пачки (1 — да, 0 — нет)", 0, 1),
     "daily_scout": ("Дневной лимит разведки, % бюджета (0 — без)", 0, 100),
     "daily_pack": ("Дневной лимит пачек, % бюджета (0 — без)", 0, 100),
@@ -240,14 +261,15 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     return aid
 
 
-async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
-    """bots: [{"u", "cpm"}] — по объявлению на каждого."""
+async def start_scout(s: dict, cl, bots: list[dict], paused: bool, budget: float | None = None) -> list[str]:
+    """bots: [{"u", "cpm"}] — по объявлению на каждого. budget=0 — без денег (АФК, ждёт своей волны)."""
+    bud = cfg(s, "scout_budget") if budget is None else budget
     uname = None
     if s.get("bd"):
         b = await db.get(db.Bedolaga, s["bd"])
         uname = await bd.bot_username(b)
     s["uname"] = uname
-    need = cfg(s, "scout_budget") * len(bots)
+    need = bud * len(bots)
     if need > 0:
         try:
             me = await cl.me()
@@ -264,7 +286,7 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
     spare = [r["u"] for r in p.get("reserve") or [] if r["u"] not in s["bots"]]
     bots = list(bots)
     for x in bots:
-        if len(live(s, "scout")) >= cfg(s, "max_scout"):
+        if bud and len(live(s, "scout")) >= cfg(s, "max_scout"):
             note(s, "⚠️ достигнут лимит объявлений разведки")
             break
         try:
@@ -287,7 +309,7 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
                 bots.append({"u": rep})
             continue
         aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], cfg(s, "scout_cpm"),
-                            cfg(s, "scout_budget"), "scout", _next_text(s), uname, paused)
+                            bud, "scout", _next_text(s), uname, paused)
         if s.get("_fails", 0) >= 3:
             note(s, "⛔️ 3 ошибки подряд — остановил создание, чтобы не плодить мусор. Причина — в строках выше.")
             s["_fails"] = 0
@@ -405,7 +427,7 @@ async def sync(s: dict, cl) -> str:
         new += 1
     gone = 0
     for aid, a in list(s["ads"].items()):
-        if a.get("state") in ("live", "retiring") and aid not in seen:
+        if a.get("state") in ("live", "retiring", "parked") and aid not in seen:
             await ad_gone(s, aid, "нет в кабинете Ads")
             gone += 1
     msg = f"🔄 Синхронизация: объявлений в Ads {len(ads)}, привязано новых {new}, обновлено {upd}, удалённых {gone}"
@@ -417,22 +439,104 @@ def preset_bots(p: dict) -> list[str]:
     return [b["u"] for g in p.get("groups") or [] for b in g["bots"]]
 
 
+async def park(s: dict, cl, aid: str, why: str) -> bool:
+    """АФК: объявление остаётся, но на паузе и без денег (остаток — на аккаунт); ждёт своей волны."""
+    a = s["ads"].get(aid)
+    if not a or a.get("state") not in ("live", "parked"):
+        return False
+    try:
+        info = await cl.ad(int(aid))
+        rest = float(info.get("remaining_budget") or 0)
+        if rest > 0:
+            await cl.ad_budget(int(aid), rest, False)
+        if not info.get("is_paused"):
+            await cl.edit_ad(int(aid), is_paused=True)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: в АФК не ушло — {e}")
+        return False
+    a["state"], a["why"] = "parked", why
+    for u in a["bots"]:
+        s["bots"].setdefault(u, {})["parked"] = aid
+    return True
+
+
+async def create_parked(s: dict, cl, bots: list[dict]) -> int:
+    """Создать объявления на всех ботов сразу — на паузе и без денег (💤 АФК). Волны потом их будят."""
+    aids = await start_scout(s, cl, bots, True, budget=0)
+    for aid in aids:
+        a = s["ads"][aid]
+        a["state"], a["why"] = "parked", "ждёт своей волны"
+        for u in a["bots"]:
+            s["bots"].setdefault(u, {})["parked"] = aid
+            s["bots"][u].pop("scout", None)
+    afk = [s["ads"][x]["bots"][0] for x in aids]
+    rest = [u for u in s.get("queue") or [] if u not in afk and s["bots"].get(u, {}).get("bad", 0) < 9]
+    s["queue"] = afk + rest  # замены из резерва тоже в очередь, непринятые Ads — убраны
+    s["total_bots"] = len(s["queue"])
+    note(s, f"💤 Создано в АФК: {len(aids)} объявлений — волны будут запускать их по очереди")
+    return len(aids)
+
+
+async def unpark(s: dict, cl, aid: str, budget: float) -> bool:
+    """Волна дошла до бота: CPM с 0.10, бюджет, снять паузу — подбор цены с начала."""
+    a = s["ads"].get(aid)
+    if not a or a.get("state") != "parked":
+        return False
+    try:
+        await cl.edit_ad(int(aid), cpm=max(MIN_CPM, cfg(s, "scout_cpm")))
+        if budget:
+            await cl.ad_budget(int(aid), budget, True)
+        pct = cfg(s, "daily_scout")
+        extra = {"daily_budget_limit": round(budget * pct / 100, 2)} if budget and pct else {}
+        try:
+            await cl.edit_ad(int(aid), is_paused=False, **extra)
+        except Exception:  # noqa: BLE001
+            await cl.edit_ad(int(aid), is_paused=False)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: из АФК не вышло — {e}")
+        return False
+    a.update({"state": "live", "cpm": max(MIN_CPM, cfg(s, "scout_cpm")), "created": time.time(), "budget": budget})
+    for f in ("found", "good", "locked", "ladder_off", "ladder_i", "dry_since", "active_since", "v_mark", "t_mark", "why"):
+        a.pop(f, None)
+    for u in a["bots"]:
+        s["bots"].setdefault(u, {}).pop("parked", None)
+        s["bots"][u]["scout"] = aid
+    return True
+
+
 async def switch_mode(s: dict, cl, mode: str) -> str:
     p = await ap.get(s["k"]) or {}
     tested = {u for u, b in s["bots"].items() if b.get("cls") or b.get("bad", 0) >= 2}
     if mode == "budget":
+        # все непроверенные объявления разведки — в АФК (пауза, деньги назад), их боты — в очередь волн первыми
         live_sc = [aid for aid, a in live(s, "scout") if a["bots"][0] not in tested]
-        running = {s["ads"][x]["bots"][0] for x in live_sc} | {u for _, a in live(s, "pack") for u in a["bots"]}
-        untouched = [u for u in preset_bots(p) + list(s["bots"]) + list(s.get("queue") or [])
+        parked = 0
+        for aid in live_sc:
+            parked += await park(s, cl, aid, "ждёт своей волны")
+            await asyncio.sleep(0.15)
+        afk = [s["ads"][x]["bots"][0] for x in live_sc if s["ads"][x].get("state") == "parked"]
+        still = [x for x in live_sc if s["ads"][x].get("state") == "live"]
+        running = {s["ads"][x]["bots"][0] for x in still} | {u for _, a in live(s, "pack") for u in a["bots"]}
+        untouched = [u for u in afk + preset_bots(p) + list(s["bots"]) + list(s.get("queue") or [])
                      if u not in tested and u not in running and s["bots"].get(u, {}).get("bad", 0) < 9]
-        s.update({"mode": "budget", "wave_ads": live_sc, "queue": list(dict.fromkeys(untouched)),
-                  "total_bots": len(tested) + len(live_sc) + len(set(untouched)), "checked": len(tested),
-                  "wave": s.get("wave") or (1 if live_sc else 0)})
-        msg = f"💰 Режим: бюджетный. Идёт проверка {len(live_sc)}, в очереди волн {len(s['queue'])}, проверено {len(tested)}"
+        s.update({"mode": "budget", "wave_ads": still, "queue": list(dict.fromkeys(untouched)),
+                  "total_bots": len(tested) + len(still) + len(set(untouched)), "checked": len(tested),
+                  "wave": s.get("wave") or (1 if still else 0)})
+        msg = (f"💰 Режим: бюджетный. В АФК ушло {parked} объявлений (деньги вернулись на аккаунт), "
+               f"в очереди волн {len(s['queue'])}, проверено {len(tested)}")
     else:
         s["mode"] = "full"
         q = list(s.get("queue") or [])
         msg = "🚀 Режим: полный."
+        woke = 0
+        for u in list(q):
+            aid = s["bots"].get(u, {}).get("parked")
+            if aid and await unpark(s, cl, aid, cfg(s, "scout_budget")):
+                q.remove(u)
+                woke += 1
+        if woke:
+            msg += f" Из АФК запущено {woke}."
+        s["queue"] = q
         if q:
             made = await start_scout(s, cl, [{"u": u} for u in q], False)
             if made:
@@ -457,7 +561,8 @@ def wave_info(s: dict) -> dict:
     left = len(s.get("queue") or [])
     est = s.get("wave", 0) + (math.ceil(left / last_n) if left else 0)
     return {"wave": s.get("wave", 0), "waves": max(est, s.get("wave", 0)), "checked": checked, "total": total,
-            "running": len(live_w), "queue": left, "wait_money": s.get("wait_money", False)}
+            "running": len(live_w), "queue": left, "wait_money": s.get("wait_money", False),
+            "afk": sum(1 for a in s["ads"].values() if a.get("state") == "parked")}
 
 
 async def budget_step(s: dict, cl) -> None:
@@ -490,6 +595,12 @@ async def budget_step(s: dict, cl) -> None:
         else:
             info["cls"] = _cls_by_found(s, a["found"])
             why = f"{CLS[info['cls']]}: показы с CPM {a['found']:g}, 👁 {st['views']}, 👤 {st['regs']}"
+            if cfg(s, "keep_topup"):  # рабочий — не выключаем: докидываем и ждём, пока наберётся пачка
+                s["checked"] = s.get("checked", 0) + 1
+                s["wave_ads"] = [x for x in s["wave_ads"] if x != aid]
+                note(s, f"✅ @{u} рабочий ({why}) — оставляю крутиться до пачки")
+                await keep_alive(s, cl, aid)
+                continue
         s["checked"] = s.get("checked", 0) + 1
         await retire(s, cl, aid, "волна: " + why)
     running = [x for x in s.get("wave_ads") or [] if (s["ads"].get(x) or {}).get("state") == "live"]
@@ -513,7 +624,18 @@ async def budget_step(s: dict, cl) -> None:
     s["wave_n"] = n
     s["wave_nmax"] = max(n, s.get("wave_nmax") or 0)
     note(s, f"🌊 Волна {s['wave']}: {n} ботов по {per:g} (свободно было {have:g}), в очереди ещё {len(s['queue'])}")
-    s["wave_ads"] = await start_scout(s, cl, [{"u": u} for u in take], False)
+    woke, fresh = [], []
+    for u in take:  # у кого уже есть объявление в АФК — будим его, остальным создаём
+        aid = s["bots"].get(u, {}).get("parked")
+        if aid and await unpark(s, cl, aid, per):
+            woke.append(aid)
+        else:
+            fresh.append(u)
+        await asyncio.sleep(0.15)
+    made = await start_scout(s, cl, [{"u": u} for u in fresh], False) if fresh else []
+    s["wave_ads"] = woke + made
+    if woke:
+        note(s, f"⏯ Из АФК в волну: {len(woke)}")
     if len(s["wave_ads"]) < n:  # кого Ads не принял — считаем проверенными
         s["checked"] = s.get("checked", 0) + (n - len(s["wave_ads"]))
 
@@ -658,6 +780,25 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
     return None
 
 
+async def keep_alive(s: dict, cl, aid: str) -> None:
+    """Рабочий бот из разведки ждёт, пока наберётся пачка: заканчиваются деньги — докинуть keep_topup TON."""
+    a, amt = s["ads"].get(aid), cfg(s, "keep_topup")
+    if not a or a.get("state") != "live" or not amt or (a.get("remaining") or 0) > 0.3:
+        return
+    if a.get("kept", 0) >= 3:
+        return
+    try:
+        if float((await cl.me()).get("remaining_budget") or 0) < amt:
+            return
+        await cl.ad_budget(int(aid), amt, True)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: не докинул бюджет — {e}")
+        return
+    a["kept"] = a.get("kept", 0) + 1
+    a["remaining"] = (a.get("remaining") or 0) + amt
+    note(s, f"💰 {a['name']}: рабочий, жду пачку — докинул {amt:g} TON")
+
+
 async def decide(s: dict, cl) -> None:
     now = time.time()
     avg = _avg_cpr(s)
@@ -702,8 +843,13 @@ async def decide(s: dict, cl) -> None:
                 b["bad"] = 2 if u in weak else b.get("bad", 0) + 1
                 b.pop("pack", None)
             note(s, "🧹 Выбыли после плохой пачки: " + ", ".join("@" + u for u in sorted(weak)))
-    # 3. пул по классам → новые пачки
+    # 2б. рабочие разведчики ждут пачку — не даём им встать без денег
     in_pack = {u for _, a in live(s, "pack") for u in a["bots"]}
+    for aid, a in live(s, "scout"):
+        b = s["bots"].get(a["bots"][0], {})
+        if b.get("cls") and b.get("bad", 0) < 2 and a["bots"][0] not in in_pack:
+            await keep_alive(s, cl, aid)
+    # 3. пул по классам → новые пачки
     pool: dict[str, list[str]] = {}
     for u, b in s["bots"].items():
         if b.get("cls") and b.get("bad", 0) < 2 and u not in in_pack:
@@ -835,14 +981,29 @@ def _step_up(s: dict, a: dict, now: float) -> float:
 
 
 async def reset_cpm(s: dict, cl) -> str:
-    """Всем живым объявлениям — CPM 0.10, подбор цены заново (найденные цены и 🔒 сбрасываются)."""
-    n, err = 0, 0
-    for aid, a in live(s):
-        try:
-            await cl.edit_ad(int(aid), cpm=MIN_CPM)
-        except Exception as e:  # noqa: BLE001
-            err += 1
-            note(s, f"⚠️ #{aid}: CPM не сбросился — {e}")
+    """CPM 0.10 всем объявлениям автопилота (живым и в АФК), подбор цены заново. Сначала синхронизация с Ads,
+    чтобы не пропустить объявления, которых бот не знал; после — проверка, что цена правда стала 0.10."""
+    try:
+        await sync(s, cl)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ синхронизация перед сбросом не удалась: {e}")
+    todo = [(aid, a) for aid, a in s["ads"].items() if a.get("state") in ("live", "parked")]
+    n, fails = 0, []
+    for aid, a in todo:
+        ok = False
+        for attempt in range(3):
+            try:
+                await cl.edit_ad(int(aid), cpm=MIN_CPM)
+                got = float((await cl.ad(int(aid))).get("cpm") or 0)
+                if abs(got - MIN_CPM) < 1e-6:
+                    ok = True
+                    break
+                err = f"Ads оставил CPM {got:g}"
+            except Exception as e:  # noqa: BLE001
+                err = str(e)
+            await asyncio.sleep(1 + attempt)
+        if not ok:
+            fails.append(f"#{aid}: {err}")
             continue
         a["cpm"], a["ladder"] = MIN_CPM, True
         for f in ("found", "good", "locked", "ladder_off", "ladder_i", "dry_since", "active_since", "v_mark", "t_mark"):
@@ -850,8 +1011,10 @@ async def reset_cpm(s: dict, cl) -> str:
         for u in a["bots"]:
             s["bots"].get(u, {}).pop("found", None)
         n += 1
-        await asyncio.sleep(0.2)
-    msg = f"↩️ CPM сброшен на {MIN_CPM:g} у {n} объявлений" + (f", ошибок {err}" if err else "") + " — подбор цены заново"
+        await asyncio.sleep(0.25)
+    msg = f"↩️ CPM 0.10 поставлен у {n} из {len(todo)} объявлений — подбор цены заново"
+    if fails:
+        msg += f"\n⚠️ Не сбросились ({len(fails)}): " + "; ".join(fails[:8])
     note(s, msg)
     return msg
 
@@ -919,7 +1082,8 @@ async def ladder(s: dict, cl) -> None:
         # ---- подъём
         a.setdefault("dry_since", a["active_since"])
         i = a.get("ladder_i", 0)
-        due = LADDER[i] if i < len(LADDER) else LADDER[-1] + 30 * (i - len(LADDER) + 1)
+        ev = cfg(s, "every_min")
+        due = ev * (i + 1) if ev else (LADDER[i] if i < len(LADDER) else LADDER[-1] + 30 * (i - len(LADDER) + 1))
         if (now - a["active_since"]) / 60 < due:
             continue
         new = round(min(cfg(s, "cpm_max"), cur + _step_up(s, a, now)), 2)

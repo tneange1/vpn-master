@@ -71,7 +71,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         except Exception:  # noqa: BLE001
             have = "?"
         rows.insert(1, ("Волны", f"волна {w['wave']} из ~{w['waves']} · проверено {w['checked']} из {w['total']} · "
-                                 f"свободно {have}" + (" · ⏸ жду пополнения" if w["wait_money"] else "")))
+                                 f"свободно {have}" + (" · ⏸ жду пополнения" if w["wait_money"] else "")
+                                 + (f" · 💤 в АФК {w['afk']}" if w.get("afk") else "")))
+    pr = P.preset_of(s)
+    rows.insert(1, ("Подбор цены", P.PRESETS[pr][0] if pr else "свой (⚙️ Правила)"))
     rt = s.get("rate") or {}
     if rt.get("rub"):
         rows.append(("Курс TON", f"{rt['rub']:.1f} ₽" + (f" · ${rt['usd']:.2f}" if rt.get("usd") else "")
@@ -98,7 +101,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
          ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 бюджетный", f"ap:md:{i}")],
         [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
         [("↩️ Сбросить CPM на 0.10", f"ap:rc:{i}"), ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
-        [("💱 Курс TON", f"ap:fx:{i}")],
+        [("🎛 Пресет: " + (P.PRESETS[pr][0].split(" — ")[0] if pr else "свой"), f"ap:pr:{i}"), ("💱 Курс TON", f"ap:fx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
@@ -117,6 +120,13 @@ async def go(c: CallbackQuery, state: FSMContext):
                   "проверяется за раз (по 1 на бота), потом следующая волна.\n🚀 <b>Полный</b> — все боты сразу "
                   "(нужно число ботов × бюджет).", "choice",
           choices=[("💰 Бюджетный (волны)", "budget"), ("🚀 Полный (все сразу)", "full")]),
+    Field("afk", "Создать объявления на всех ботов сразу, но в 💤 АФК (пауза, без денег)? Волна будит своих, "
+                 "остальные ждут. Так все объявления уже пройдут модерацию заранее.", "choice",
+          choices=[("💤 Да, все сразу в АФК", "1"), ("🌊 Нет, создавать по волнам", "0")],
+          when=lambda v: v.get("mode") == "budget"),
+    Field("preset", "🎛 Как часто подбирать цену?\nНет показов → CPM +0.10, пошли — −0.10 шаг за шагом, пропали — "
+                    "назад на прошлую цену.", "choice",
+          choices=[(lab, x) for x, (lab, _) in P.PRESETS.items()]),
     Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждого бота своя метка, чтобы видеть регистрации:", "choice",
           choices=_bd_choices),
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
@@ -124,7 +134,7 @@ async def go(c: CallbackQuery, state: FSMContext):
                     "в полном режиме можно <code>0</code> — создать без денег):", "num", optional=True, default=1),
     Field("warmup", "⏱ Сколько часов разведки до решения по боту (класс, выключить невыгодного)?", "choice",
           choices=[(f"{h_} ч", str(h_)) for h_ in P.WARMUPS], when=lambda v: v.get("mode") == "full"),
-    Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 на 1, 3, 5, 10, 15… минуте, "
+    Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 по выбранному пресету, "
                  "пока не пойдут показы. Минимум Telegram — <code>0.10</code>:", "num", optional=True, default=0.1),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
 ])
@@ -194,6 +204,8 @@ async def go_confirm(c: CallbackQuery):
     if v.get("warmup"):
         s["cfg"]["warmup_h"] = float(v["warmup"])
     s["mode"] = v.get("mode") or "full"
+    if v.get("preset") in P.PRESETS:
+        P.apply_preset(s, v["preset"])
     await c.answer("Создаю…")
     await show(c, "⏳ Собираю тексты из тарифов и создаю объявления — пару минут…", None)
     cl = client(await prof(int(pid)))
@@ -206,6 +218,8 @@ async def go_confirm(c: CallbackQuery):
         if s["mode"] == "budget":
             s["queue"] = [b["u"] for b in job["bots"]]
             s["total_bots"] = len(s["queue"])
+            if v.get("afk") == "1":
+                await P.create_parked(s, cl, job["bots"])
             await P.budget_step(s, cl)
         else:
             await P.start_scout(s, cl, job["bots"], v.get("start") == "pause")
@@ -521,7 +535,7 @@ async def reset_cpm(c: CallbackQuery):
     parts = c.data.split(":")
     pid, k = parts[2], parts[3]
     s = await P.load(k)
-    n = len(P.live(s))
+    n = sum(1 for a in s["ads"].values() if a.get("state") in ("live", "parked"))
     if len(parts) < 5:
         return await show(c, f"↩️ <b>Сбросить CPM на 0.10 у {n} объявлений?</b>\nПодбор цены начнётся заново: найденные "
                              "цены и 🔒 сбросятся, статистика показов останется. Пока цена подбирается, показов может "
@@ -530,6 +544,21 @@ async def reset_cpm(c: CallbackQuery):
     msg = await P.reset_cpm(s, client(await prof(int(pid))))
     await P.save(k, s)
     await _view(c, int(pid), k, note=msg)
+
+
+@router.callback_query(F.data.startswith("ap:pr:"))
+async def preset_pick(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4:
+        name = P.apply_preset(s, parts[4])
+        await P.save(k, s)
+        return await _view(c, int(pid), k, note=f"🎛 {name}")
+    cur = P.preset_of(s)
+    await show(c, "🎛 <b>Как часто подбирать цену</b>\n\nНет показов → CPM +0.10.\nПошли показы → CPM −0.10 шаг за шагом.\nПоказы пропали → назад на прошлую цену и стоп.\n\nВыбери, как часто это делать:",
+               kb(*[[(("✅ " if cur == x else "") + lab, f"ap:pr:{pid}:{k}:{x}")] for x, (lab, _) in P.PRESETS.items()],
+                  [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
 
 @router.callback_query(F.data.startswith("ap:wu:"))

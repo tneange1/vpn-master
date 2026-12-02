@@ -23,7 +23,7 @@ from .servers import SERVER_FIELDS, ensure_server
 router = Router(name="pbak")
 
 
-class Up(StatesGroup):
+class PanelBackupUpload(StatesGroup):
     file = State()
 
 
@@ -153,13 +153,13 @@ async def pb_restore(c: CallbackQuery, bot: Bot):
 @router.callback_query(F.data.startswith("pb:up:"))
 async def pb_upload(c: CallbackQuery, state: FSMContext):
     pid = int(c.data.split(":")[2])
-    await state.set_state(Up.file)
+    await state.set_state(PanelBackupUpload.file)
     await state.update_data(pid=pid)
     await show(c, "📥 Пришли файл бэкапа панели (<code>.tar.gz</code>, который делал этот бот), до 20 МБ — "
                   "больше Telegram боту не отдаёт.", kb([("✖️ Отмена", f"pb:l:{pid}")]))
 
 
-@router.message(Up.file, F.document)
+@router.message(PanelBackupUpload.file, F.document)
 async def pb_upload_file(m: Message, state: FSMContext, bot: Bot):
     pid = (await state.get_data())["pid"]
     await state.clear()

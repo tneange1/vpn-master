@@ -22,7 +22,7 @@ from .ads import client, prof
 router = Router(name="adsbulk")
 
 
-class Up(StatesGroup):
+class AdsPresetUpload(StatesGroup):
     file = State()
 
 
@@ -63,13 +63,13 @@ async def example(c: CallbackQuery):
 @router.callback_query(F.data.startswith("ads:pu:"))
 async def upload(c: CallbackQuery, state: FSMContext):
     pid = int(c.data.split(":")[2])
-    await state.set_state(Up.file)
+    await state.set_state(AdsPresetUpload.file)
     await state.update_data(pid=pid)
     await show(c, "📥 Пришли файл пресета (<b>.xlsx</b> или <b>.json</b>) — или просто список @ботов сообщением.",
                kb([("✖️ Отмена", f"ads:pr:{pid}")]))
 
 
-@router.message(Up.file)
+@router.message(AdsPresetUpload.file)
 async def upload_got(m: Message, state: FSMContext, bot: Bot):
     pid = (await state.get_data())["pid"]
     await state.clear()

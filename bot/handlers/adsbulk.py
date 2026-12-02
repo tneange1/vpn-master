@@ -104,7 +104,7 @@ async def _cur(pid: int) -> str | None:
 
 
 async def _view(event, pid: int, k: str, note: str | None = None):
-    """Пресет: сверху — пачки автопилота и их результат; ниже — автопилот, режим, проверка ботов, «⋯ Ещё»."""
+    """Пресет: сверху — пачки автопилота и их результат; ниже — автопилот, режим, «⋯ Ещё»."""
     from .. import adspilot as P
     from ..tonrate import roi
     p = await ap.get(k)
@@ -138,8 +138,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     if st:
         rows.append([("🔀 Переключить на " + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"),
                       f"ap:md:{pid}:{k}:p")])
-    rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}"),
-                 ("⋯ Ещё", f"ads:pm:{pid}:{k}")])
+    rows.append([("⋯ Ещё", f"ads:pm:{pid}:{k}")])  # ботов автопилот проверяет сам при создании
     rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
     await show(event, (f"{note}\n\n" if note else "") + "\n".join(lines) +
                "\n\nОтдельные объявления — «🤖 Автопилот → 📦 Объявления».", kb(*rows))

@@ -131,7 +131,7 @@ import asyncio, json
 from app.config import settings
 from app.database.database import AsyncSessionLocal
 async def m():
-    out = {"mode": getattr(settings, "SALES_MODE", "classic"), "tariffs": [], "classic": {}}
+    out = {"mode": getattr(settings, "SALES_MODE", "classic"), "tariffs": [], "classic": {}, "promo": None}
     dis = str(getattr(settings, "TRIAL_DISABLED_FOR", "none"))
     if dis not in ("telegram", "all") and int(getattr(settings, "TRIAL_DURATION_DAYS", 0) or 0) > 0 \\
             and not getattr(settings, "TRIAL_PAYMENT_ENABLED", False):
@@ -143,9 +143,23 @@ async def m():
             out["classic"][str(d)] = v / 100
     out["classic_gb"] = getattr(settings, "DEFAULT_TRAFFIC_LIMIT_GB", None)
     out["classic_devices"] = getattr(settings, "DEFAULT_DEVICE_LIMIT", None)
-    try:
-        from app.database.crud.tariff import get_all_tariffs
-        async with AsyncSessionLocal() as db:
+    async with AsyncSessionLocal() as db:
+        default = None
+        try:  # промо-группа, в которую попадает новый пользователь (из рекламы)
+            from app.database.crud.promo_group import get_default_promo_group
+            default = await get_default_promo_group(db)
+        except Exception as e:
+            out["promo_error"] = str(e)[:150]
+        def disc(d):
+            try:
+                return int(default.get_discount_percent("period", int(d))) if default else 0
+            except Exception:
+                return 0
+        if default:
+            out["promo"] = {"id": default.id, "name": default.name}
+        out["classic_disc"] = {d: disc(d) for d in out["classic"]}
+        try:
+            from app.database.crud.tariff import get_all_tariffs
             try:
                 ts = await get_all_tariffs(db, include_inactive=False)
             except TypeError:
@@ -153,11 +167,16 @@ async def m():
             for t in ts:
                 if not getattr(t, "is_active", True):
                     continue
-                out["tariffs"].append({"name": t.name, "gb": t.traffic_limit_gb, "devices": t.device_limit,
-                                       "prices": {k: v / 100 for k, v in (t.period_prices or {}).items() if v},
+                allowed = [g.id for g in (getattr(t, "allowed_promo_groups", None) or [])]
+                if allowed and default and default.id not in allowed:
+                    continue  # новому пользователю этот тариф не виден
+                prices = {k: v / 100 for k, v in (t.period_prices or {}).items() if v}
+                out["tariffs"].append({"name": t.name, "desc": (t.description or "")[:200], "gb": t.traffic_limit_gb,
+                                       "devices": t.device_limit, "prices": prices,
+                                       "disc": {k: disc(k) for k in prices},
                                        "trial": bool(getattr(t, "is_trial_available", False))})
-    except Exception as e:
-        out["tariffs_error"] = str(e)[:200]
+        except Exception as e:
+            out["tariffs_error"] = str(e)[:200]
     print("##OFFER " + json.dumps(out, ensure_ascii=False))
 asyncio.run(m())
 """

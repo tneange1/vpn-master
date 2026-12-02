@@ -35,6 +35,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
@@ -61,6 +62,10 @@ LABELS = {
     "b_cheap": ("💚 Бюджетные — показы при CPM до", 0.1, 10000),
     "b_mid": ("💛 Средние — показы при CPM до (выше — ❤️ богатые)", 0.1, 10000),
     "check_min": ("Подбор цены: проверка после первых показов, мин", 1, 1440),
+    "roi_kill": ("Невыгодно: окупаемость хуже, %", -100, 0),
+    "topup": ("Пополнять окупающиеся пачки (1 — да, 0 — нет)", 0, 1),
+    "daily_scout": ("Дневной лимит разведки, % бюджета (0 — без)", 0, 100),
+    "daily_pack": ("Дневной лимит пачек, % бюджета (0 — без)", 0, 100),
 }
 CLS = {"cheap": "💚 бюджетные", "mid": "💛 средние", "exp": "❤️ богатые"}
 MODES = {"full": "🚀 полный", "budget": "💰 бюджетный"}
@@ -128,6 +133,7 @@ def summary(s: dict) -> dict:
     rv = sum(a.get("s", {}).get("revenue", 0) for a in s["ads"].values())
     return {"spent": sp, "views": vw, "clicks": ck, "regs": rg, "cpr": sp / rg if rg else None,
             "paid": pd, "revenue": rv, "cpp": sp / pd if pd else None,
+            "spent_rub": sp * (s.get("rate") or {}).get("rub") if (s.get("rate") or {}).get("rub") else None,
             "scouts": len(live(s, "scout")), "packs": len(live(s, "pack")),
             "stage": "разведка" if live(s, "scout") else ("пачки" if live(s, "pack") else "—")}
 
@@ -182,16 +188,23 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     cpm = max(MIN_CPM, cpm)
     if budget and budget < MIN_BUDGET:
         budget = MIN_BUDGET
+    pct = cfg(s, "daily_scout" if kind == "scout" else "daily_pack")
+    daily = round(budget * pct / 100, 2) if budget and pct else None
     ad, err = None, None
-    for _ in range(4):
+    for _ in range(5):
         try:
             ad = await cl.create_ad(title=name[:128], promote_url=url, cpm=round(cpm, 2), placement="bot_banner",
                                     target={"type": "bots", "bot_ids": ["@" + x for x in bots]},
                                     text=_text(s, text_id), initial_budget=budget or None,
-                                    is_paused=True if paused else None)
+                                    daily_budget_limit=daily, is_paused=True if paused else None)
             break
         except Exception as e:  # noqa: BLE001
             err = e
+            if daily and "DAILY" in str(e).upper():  # слишком маленький лимит: пробуем 1, потом без лимита
+                old, daily = daily, (MIN_BUDGET if daily < MIN_BUDGET else None)
+                note(s, f"📅 {name}: Telegram не принял дневной лимит {old:g} ({e}) — ставлю "
+                        + (f"{daily:g}" if daily else "без лимита"))
+                continue
             if "WORDS_NOT_ALLOWED" in str(e) or "TEXT" in str(e).upper() and "INVALID" in str(e).upper():
                 for t in s["texts"]:
                     if t["id"] == text_id and t.get("on", True):
@@ -214,6 +227,7 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     s["_fails"] = 0
     aid = str(ad["ad_id"])
     s["ads"][aid] = {"kind": kind, "name": name, "bots": bots, "cpm": round(cpm, 2), "camp_id": camp_id,
+                     "daily": daily, "budget": budget,
                      "param": param, "text": text_id, "created": time.time(), "state": "live",
                      "s": {"spent": 0.0, "views": 0, "clicks": 0, "regs": 0}}
     return aid
@@ -626,6 +640,12 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
     if s.get("_paid_total") and st["spent"] > cfg(s, "kill_spent") * bots * 2 and not st.get("paid") \
             and not st.get("revenue"):
         return f"потрачено {st['spent']:.2f}, регистраций {st['regs']}, но ни одной покупки"
+    rate = (s.get("rate") or {}).get("rub")
+    if rate and st["spent"] > cfg(s, "kill_spent") * bots * 2:
+        from .tonrate import roi
+        r = roi(st["spent"], st.get("revenue") or 0, rate)
+        if r["roi"] is not None and r["roi"] < cfg(s, "roi_kill"):
+            return (f"окупаемость {r['roi']:.0f}% (потрачено {r['spent_rub']:.0f} ₽, доход {st.get('revenue') or 0:.0f} ₽)")
     if st["regs"] and avg and st["spent"] / st["regs"] > cfg(s, "kill_ratio") * avg:
         return f"регистрация {st['spent'] / st['regs']:.2f} — дороже средней {avg:.2f} в {cfg(s, 'kill_ratio'):g}+ раза"
     return None
@@ -716,6 +736,31 @@ async def decide(s: dict, cl) -> None:
                 sc = s["bots"][u].get("scout")
                 if sc and cfg(s, "autodelete"):
                     await retire(s, cl, sc, "бот переехал в пачку")
+    # 3б. окупающиеся пачки — бюджет в первую очередь
+    rate = (s.get("rate") or {}).get("rub")
+    if cfg(s, "topup") and rate:
+        from .tonrate import roi
+        good = []
+        for aid, a in live(s, "pack"):
+            r = roi(a["s"]["spent"], a["s"].get("revenue") or 0, rate)
+            if r["roi"] is not None and r["roi"] > 0 and (a.get("remaining") or 0) < max(MIN_BUDGET, (a.get("budget") or cfg(s, "pack_budget")) * 0.2):
+                good.append((r["roi"], aid, a))
+        for _, aid, a in sorted(good, key=lambda x: x[0], reverse=True):
+            if money is None:
+                try:
+                    money = float((await cl.me()).get("remaining_budget") or 0)
+                except Exception:  # noqa: BLE001
+                    money = 0.0
+            amt = max(MIN_BUDGET, round((a.get("budget") or cfg(s, "pack_budget")) * 0.5, 2))
+            if money < amt:
+                note(s, f"💸 {a['name']} окупается, но пополнить нечем (свободно {money:g})")
+                break
+            try:
+                await cl.ad_budget(int(aid), amt, True)
+                money -= amt
+                note(s, f"💰 {a['name']}: окупается — пополнил на {amt:g}")
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: не пополнилось — {e}")
     # 4. нехватка ботов → разведка из резерва
     p = await ap.get(s["k"])
     fresh = [r["u"] for r in (p or {}).get("reserve") or [] if r["u"] not in s["bots"]]
@@ -790,8 +835,11 @@ async def ladder(s: dict, cl) -> None:
             continue
         views = int(info.get("views") or 0)
         cur = float(info.get("cpm") or a["cpm"])
-        if info.get("is_paused") or info.get("status") != "active" or float(info.get("remaining_budget") or 0) <= 0:
-            a.pop("active_since", None)  # модерация/пауза/нет денег — время не считаем
+        lim, spent_today = float(info.get("daily_budget_limit") or 0), float(info.get("daily_spent_budget") or 0)
+        if info.get("is_paused") or info.get("status") != "active" or float(info.get("remaining_budget") or 0) <= 0 \
+                or (lim and spent_today >= lim * 0.98):
+            a.pop("active_since", None)  # модерация/пауза/нет денег/выбран дневной лимит — время не считаем
+            a.pop("dry_since", None)
             continue
         a.setdefault("active_since", now)
         if views > 0:  # ---- спуск
@@ -887,6 +935,12 @@ async def cleanup(s: dict, cl) -> None:
 
 async def tick(s: dict, cl, force: bool = False) -> list[str]:
     n0 = len(s.get("log", []))
+    try:
+        from . import tonrate
+        r = await tonrate.get()
+        s["rate"] = {k_: r.get(k_) for k_ in ("usd", "rub", "src", "t", "err")}
+    except Exception:  # noqa: BLE001
+        pass
     await collect(s, cl)
     if s.get("mode") == "budget":
         await budget_step(s, cl)

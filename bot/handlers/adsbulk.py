@@ -187,6 +187,12 @@ async def tier_summary(c: CallbackQuery):
             ("Покупки", str(paid) + (f" · {money(tot['spent'] / paid, cur)}/покупку" if paid else "")),
             ("Доход (Bedolaga)", f"{tot['revenue']:,.0f} ₽".replace(",", " ")),
             ("Конверсия рег → покупка", f"{paid / regs * 100:.1f}%" if regs else "—")]
+    rate = (st.get("rate") or {}).get("rub")
+    if rate and tot["spent"]:
+        from ..tonrate import roi
+        r = roi(tot["spent"], tot["revenue"], rate)
+        rows.append(("Окупаемость", f"траты {r['spent_rub']:,.0f} ₽ → {'+' if r['profit'] >= 0 else ''}"
+                                    f"{r['profit']:,.0f} ₽ ({r['roi']:+.0f}%)".replace(",", " ")))
     if cls:
         rows.append(("Классы автопилота", ", ".join(f"{P.CLS[c_]}: {v}" for c_, v in cls.items())))
     await show(c, "", kb([("🔄 Обновить", c.data), ("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),

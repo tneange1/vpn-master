@@ -72,6 +72,15 @@ async def _view(event, pid: int, k: str, note: str | None = None):
             have = "?"
         rows.insert(1, ("Волны", f"волна {w['wave']} из ~{w['waves']} · проверено {w['checked']} из {w['total']} · "
                                  f"свободно {have}" + (" · ⏸ жду пополнения" if w["wait_money"] else "")))
+    rt = s.get("rate") or {}
+    if rt.get("rub"):
+        rows.append(("Курс TON", f"{rt['rub']:.1f} ₽" + (f" · ${rt['usd']:.2f}" if rt.get("usd") else "")
+                     + f" · {rt.get('src')} · {_t(rt.get('t'))}"))
+        if sm.get("spent_rub"):
+            from ..tonrate import roi as _roi
+            r = _roi(sm["spent"], sm["revenue"], rt["rub"])
+            rows.append(("Окупаемость", f"траты {r['spent_rub']:,.0f} ₽ · доход {sm['revenue']:,.0f} ₽ · "
+                                        f"{'+' if r['profit'] >= 0 else ''}{r['profit']:,.0f} ₽ ({r['roi']:+.0f}%)".replace(",", " ")))
     classes = {}
     for b in s["bots"].values():
         if b.get("cls") and b.get("bad", 0) < 2:
@@ -89,6 +98,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
          ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 бюджетный", f"ap:md:{i}")],
         [("⚙️ Правила", f"ap:cfg:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
         [("↩️ Сбросить CPM на 0.10", f"ap:rc:{i}"), ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
+        [("💱 Курс TON", f"ap:fx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("⛔️ Остановить всё", f"ap:stop:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
@@ -437,12 +447,15 @@ async def _ad_card(c: CallbackQuery, pid, k, aid):
             ("Регистрации", str(st.get("regs", 0))),
             ("Покупки / доход", f"{st.get('paid', 0)} / {st.get('revenue', 0):,.0f} ₽".replace(",", " ")
              + (f" · конверсия {st.get('rate', 0):g}%" if st.get("rate") else "")),
+            ("Окупаемость", _roi_line(st, s)),
+            ("Дневной лимит", f"{a['daily']:g}" if a.get("daily") else "нет"),
             ("Bedolaga", (f"кампания #{a['camp_id']} · ?start={a.get('param')}" if a.get("camp_id") else "—")
              + (" (удалена)" if a.get("camp_deleted") else "")),
             ("Текст", P._text(s, a["text"]) if a.get("text") is not None else "—")]
     btns = []
     if a.get("state") == "live":
-        btns.append([("✍️ Сменить текст", f"ap:ct:{pid}:{k}:{aid}"), ("📢 В кабинете", f"ads:a:{pid}:{aid}")])
+        btns.append([("✍️ Сменить текст", f"ap:ct:{pid}:{k}:{aid}"), ("📅 Дневной лимит", f"ap:dl:{pid}:{k}:{aid}")])
+        btns.append([("📢 В кабинете Ads", f"ads:a:{pid}:{aid}")])
     btns.append([("⬅️ Объявления", f"ap:ads:{pid}:{k}")])
     await show(c, "", kb(*btns), card=Card(f"📢 #{aid} {a['name']}", rows))
 
@@ -504,3 +517,89 @@ async def warmup_pick(c: CallbackQuery):
                kb([((("✅ " if cur == h_ else "") + f"{h_} ч"), f"ap:wu:{pid}:{k}:{h_}") for h_ in P.WARMUPS[:4]],
                   [((("✅ " if cur == h_ else "") + f"{h_} ч"), f"ap:wu:{pid}:{k}:{h_}") for h_ in P.WARMUPS[4:]],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+def _roi_line(st: dict, s: dict) -> str:
+    from ..tonrate import roi
+    rate = (s.get("rate") or {}).get("rub")
+    r = roi(st.get("spent", 0), st.get("revenue", 0) or 0, rate)
+    if r["roi"] is None:
+        return "нет данных (нет трат или курса)"
+    return (f"траты {r['spent_rub']:,.0f} ₽ · доход {st.get('revenue', 0) or 0:,.0f} ₽ · "
+            f"{r['roi']:+.0f}%").replace(",", " ")
+
+
+@router.callback_query(F.data.startswith("ap:dl:"))
+async def daily_limit(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k, aid = c.data.split(":")
+    await start_form(c, state, "ap_daily", ctx={"pid": int(pid), "k": k, "aid": aid})
+
+
+@form("ap_daily", "📅 Дневной лимит", [Field("v", "Лимит трат в день для этого объявления (0 — без лимита):", "num")])
+async def daily_done(event, values, ctx):
+    s = await P.load(ctx["k"])
+    v = float(values["v"])
+    try:
+        await client(await prof(ctx["pid"])).edit_ad(int(ctx["aid"]), daily_budget_limit=v or None)
+    except Exception as e:  # noqa: BLE001
+        return await say(event, f"❌ Ads: <code>{h(e)}</code>", kb([("⬅️ Назад", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")]))
+    s["ads"][ctx["aid"]]["daily"] = v or None
+    P.note(s, f"📅 #{ctx['aid']}: дневной лимит {v:g}" if v else f"📅 #{ctx['aid']}: без дневного лимита")
+    await P.save(ctx["k"], s)
+    await say(event, "✅ Дневной лимит сохранён.", kb([("⬅️ К объявлению", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")]))
+
+
+# ---- курс TON
+@router.callback_query(F.data.startswith("ap:fx:"))
+async def fx(c: CallbackQuery):
+    from .. import tonrate
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) > 4 and parts[4] == "del":
+        await tonrate.set_key(None)
+    r = await tonrate.get(force=True)
+    has = bool(await tonrate.key())
+    s = await P.load(k)
+    if s:
+        s["rate"] = {x: r.get(x) for x in ("usd", "rub", "src", "t", "err")}
+        await P.save(k, s)
+    txt = (f"💱 <b>Курс TON</b>\n\n1 TON = <b>{r['rub']:.2f} ₽</b>" if r.get("rub") else "💱 <b>Курс TON</b>\n\nкурса нет")
+    if r.get("usd"):
+        txt += f" · ${r['usd']:.2f}"
+    txt += f"\nИсточник: {h(r.get('src'))} · {_t(r.get('t'))} UTC"
+    if r.get("err"):
+        txt += f"\n⚠️ {h(r['err'])}"
+    txt += ("\n\n<b>Wallet P2P</b>: " + ("ключ задан — курс с P2P (медиана 5 самых дешёвых продавцов TON)." if has else
+            "ключа нет — курс CoinGecko + наценка P2P. Ключ: Wallet → P2P Маркет → Мой профиль → API-ключи → "
+            "«Создать API ключ».")
+            + f"\nНаценка без ключа: +{await tonrate.markup():g} ₽.\n\nКурс нужен для окупаемости: траты в TON → ₽ "
+              "и сравнение с доходом кампании в Bedolaga.")
+    rows = [[("🔑 Ключ Wallet P2P", f"ap:fk:{pid}:{k}")] + ([("🗑 Убрать ключ", f"ap:fx:{pid}:{k}:del")] if has else []),
+            [("➕ Наценка, ₽", f"ap:fm:{pid}:{k}"), ("🔄 Обновить", f"ap:fx:{pid}:{k}")],
+            [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
+    await show(c, txt, kb(*rows))
+
+
+@router.callback_query(F.data.startswith(("ap:fk:", "ap:fm:")))
+async def fx_set(c: CallbackQuery, state: FSMContext):
+    act, pid, k = c.data.split(":")[1:4]
+    await start_form(c, state, "ap_fxkey" if act == "fk" else "ap_fxm", ctx={"pid": int(pid), "k": k})
+
+
+@form("ap_fxkey", "🔑 Wallet P2P", [Field("v", "API-ключ Wallet P2P (сообщение удалю):", secret=True)])
+async def fx_key_done(event, values, ctx):
+    from .. import tonrate
+    await tonrate.set_key(values["v"].strip())
+    r = await tonrate.get(force=True)
+    ok = r.get("src") == "Wallet P2P"
+    await say(event, (f"✅ Ключ работает: 1 TON = {r['rub']:.2f} ₽" if ok else
+                      f"⚠️ Ключ сохранён, но P2P не ответил: {h(r.get('err') or '?')} — пока курс из запасного источника."),
+              kb([("💱 Курс TON", f"ap:fx:{ctx['pid']}:{ctx['k']}")]))
+
+
+@form("ap_fxm", "➕ Наценка P2P", [Field("v", "Наценка к биржевому курсу в ₽ (когда нет ключа P2P), например <code>5</code>:", "num")])
+async def fx_m_done(event, values, ctx):
+    await db.set_setting("ton_rub_markup", str(float(values["v"])))
+    from .. import tonrate
+    await tonrate.get(force=True)
+    await say(event, "✅ Наценка сохранена.", kb([("💱 Курс TON", f"ap:fx:{ctx['pid']}:{ctx['k']}")]))

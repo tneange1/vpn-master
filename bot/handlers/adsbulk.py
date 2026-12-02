@@ -104,49 +104,53 @@ async def _cur(pid: int) -> str | None:
 
 
 async def _view(event, pid: int, k: str, note: str | None = None):
+    """Пресет: сверху — пачки автопилота и их результат; ниже — автопилот, режим, проверка ботов, «⋯ Ещё»."""
     from .. import adspilot as P
+    from ..tonrate import roi
     p = await ap.get(k)
     if not p:
         return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
     st = await P.load(k)
-    lines = []
-    for tier in p["tiers"]:
-        gs = [g for g in p["groups"] if g["tier"] == tier]
-        n = sum(len(g["bots"]) for g in gs)
-        mau = _mau({"bots": [b for g in gs for b in g["bots"]]})
-        lines.append(f"• <b>{h(tier)}</b>: {n} ботов{mau}")
-    if p.get("reserve"):
-        lines.append(f"🧰 Резерв: {len(p['reserve'])} ботов — автопилот подставит их вместо непринятых Ads")
+    n_bots = sum(len(g["bots"]) for g in p["groups"])
+    lines = [f"📦 <b>{h(p['name'])}</b> · {n_bots} ботов" + (f", резерв {len(p['reserve'])}" if p.get("reserve") else "")]
     if st:
+        cur = await _cur(pid)
+        rate = (st.get("rate") or {}).get("rub")
         sm = P.summary(st)
-        lines.append(f"\n🤖 Автопилот: {P.MODES.get(st.get('mode', 'full'))} · {'▶️' if st.get('on') else '⏸'} · "
-                     f"разведка {sm['scouts']}, пачки {sm['packs']} · 👤 {sm['regs']} · 💳 {sm['paid']}")
-    rows = [[(f"📊 {t[:40]}", f"ads:pt:{pid}:{k}:{n}")] for n, t in enumerate(p["tiers"])]
-    rows.append([("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")])
+        lines.append(f"🤖 {P.MODES.get(st.get('mode', 'full'))} · {'▶️ работает' if st.get('on') else '⏸ пауза'} · "
+                     f"разведка {sm['scouts']} · пачек {sm['packs']}")
+        packs = [(aid, a) for aid, a in st["ads"].items() if a["kind"] == "pack" and a.get("state") in ("live", "retiring")]
+        if packs:
+            lines.append("\n<b>Пачки</b>")
+            for aid, a in sorted(packs, key=lambda x: (x[1].get("cls") or "", x[1]["name"])):
+                x = a["s"]
+                r = roi(x.get("spent", 0), x.get("revenue", 0) or 0, rate)
+                lines.append(
+                    f"{h(a['name'])} · {len(a['bots'])} бот. · CPM {a['cpm']:g}\n"
+                    f"   👁 {x.get('views', 0)} · 💸 {money(x.get('spent', 0), cur)} · 👤 {x.get('regs', 0)} · "
+                    f"💳 {x.get('paid', 0)}" + (f" · {r['roi']:+.0f}%" if r["roi"] is not None else ""))
+        else:
+            lines.append("\nПачек пока нет — они собираются после разведки (от "
+                         f"{P.cfg(st, 'pack_min'):g} ботов одного класса).")
+    else:
+        lines.append("\nАвтопилот ещё не запускали.")
+    rows = [[("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")]]
     if st:
         rows.append([("🔀 Переключить на " + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"),
                       f"ap:md:{pid}:{k}:p")])
     rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}"),
                  ("⋯ Ещё", f"ads:pm:{pid}:{k}")])
     rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
-    await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>\n\n" + "\n".join(lines) +
-               "\n\nНажми на категорию — сводка её кампаний: показы, траты, регистрации, покупки.", kb(*rows))
+    await show(event, (f"{note}\n\n" if note else "") + "\n".join(lines) +
+               "\n\nОтдельные объявления — «🤖 Автопилот → 📦 Объявления».", kb(*rows))
 
 
 @router.callback_query(F.data.startswith("ads:pm:"))
 async def more(c: CallbackQuery):
     _, _, pid, k = c.data.split(":")
-    p = await ap.get(k)
-    cur = await _cur(int(pid))
-    rows = [[("🚀 Создать кампании по 10 вручную", f"ads:pl:{pid}:{k}")]]
-    rows += [[(f"💰 CPM «{t[:22]}»: {money(p['tiers'][t], cur) if p['tiers'][t] else '0.10'}", f"ads:pc:{pid}:{k}:{n}")]
-             for n, t in enumerate(p["tiers"])]
-    if p.get("runs"):
-        rows.append([("📊 Результаты ручных кампаний", f"ads:prs:{pid}:{k}")])
-    rows += [[("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")],
-             [("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger"), ("⬅️ К пресету", f"ads:pv:{pid}:{k}")]]
-    await show(c, "⋯ <b>Ещё</b>\nРучные кампании по 10 — без автопилота: CPM на категорию задаёшь сам "
-                  "(не задан — 0.10). Обычно это не нужно — автопилот собирает пачки сам.", kb(*rows))
+    await show(c, "⋯ <b>Ещё</b>", kb([("🧹 Пустые кампании Bedolaga", f"ads:pcl:{pid}:{k}")],
+                                    [("🗑 Удалить пресет", f"ads:pd:{pid}:{k}", "danger")],
+                                    [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]))
 
 
 @router.callback_query(F.data.startswith("ads:pt:"))

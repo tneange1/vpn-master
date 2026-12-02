@@ -35,7 +35,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 6,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
@@ -53,7 +53,8 @@ LABELS = {
     "scout_cpm": ("Стартовый CPM разведки (мин. 0.10)", 0.1, 10000),
     "cpm_step": ("Шаг подъёма CPM, если нет показов", 0.01, 100),
     "cpm_max": ("Потолок CPM разведки", 0.1, 10000),
-    "pack_size": ("Ботов в пачке", 2, 100),
+    "pack_size": ("Ботов в пачке (максимум)", 2, 100),
+    "pack_min": ("Ботов в пачке (минимум, чтобы собрать сразу)", 1, 100),
     "pack_budget": ("Бюджет пачки (мин. 1)", 1, 100000),
     "rotate_h": ("Смена текстов, раз в ч", 1, 720),
     "max_scout": ("Макс. объявлений разведки", 1, 500),
@@ -145,8 +146,12 @@ def _text(s: dict, tid: int) -> str:
     return s["texts"][0]["text"]
 
 
-def best_text(s: dict) -> int:
+def best_text(s: dict, cls: str | None = None) -> int:
+    """Лучший текст; cls — класс пачки: сначала тексты этого класса, потом общие."""
     on = [t for t in s["texts"] if t.get("on", True)]
+    if cls:
+        own = [t for t in on if t.get("cls") == cls]
+        on = own or [t for t in on if not t.get("cls")] or on
 
     def score(t):
         if t.get("revenue") and t["spent"]:
@@ -162,7 +167,9 @@ def best_text(s: dict) -> int:
 
 
 def _next_text(s: dict) -> int:
-    on = [t["id"] for t in s["texts"] if t.get("on", True)] or [0]
+    """Разведка (класс ещё неизвестен) — по кругу общие тексты."""
+    on = [t["id"] for t in s["texts"] if t.get("on", True) and not t.get("cls")] or \
+        [t["id"] for t in s["texts"] if t.get("on", True)] or [s["texts"][0]["id"]]
     s["_ti"] = (s.get("_ti", -1) + 1) % len(on)
     return on[s["_ti"]]
 
@@ -518,7 +525,7 @@ async def tariff_texts(s: dict) -> str:
         return "Bedolaga не выбран — тексты остаются общими"
     b = await db.get(db.Bedolaga, s["bd"])
     o = await bd.offer(b)
-    texts = adtexts.build(o)
+    texts = adtexts.build_classed(o)
     if not texts:
         return "в Bedolaga не нашёл тарифов с ценами — тексты остаются общими"
     sig = adtexts.signature(o)
@@ -530,14 +537,14 @@ async def tariff_texts(s: dict) -> str:
             t["on"] = False
         elif not t.get("src"):
             t["on"] = False
-    for t in texts:
+    for t, tc in texts:
         if t in have:
             for x in s["texts"]:
                 if x["text"] == t:
-                    x.update({"on": True, "src": "tariff", "sig": sig})
+                    x.update({"on": True, "src": "tariff", "sig": sig, "cls": tc})
             continue
         s["texts"].append({"id": nid, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0, "on": True,
-                           "src": "tariff", "sig": sig})
+                           "src": "tariff", "sig": sig, "cls": tc})
         nid += 1
         added += 1
     s["tariff_sig"] = sig
@@ -705,37 +712,69 @@ async def decide(s: dict, cl) -> None:
     if budget_mode:
         scouting = bool(s.get("queue")) or any((s["ads"].get(x) or {}).get("state") == "live" for x in s.get("wave_ads") or [])
     money, per_pack = None, None
-    size = int(cfg(s, "pack_size"))
-    for c, us in ({} if budget_mode and scouting else pool).items():  # бюджетный: пачки — только после всех волн
+    size, pmin = int(cfg(s, "pack_size")), max(1, int(cfg(s, "pack_min")))
+
+    async def _money():
+        nonlocal money
+        if money is None:
+            try:
+                money = float((await cl.me()).get("remaining_budget") or 0)
+            except Exception:  # noqa: BLE001
+                money = 0.0
+        return money
+
+    def _cpm(us):
+        mx = max(s["bots"][u].get("found") or s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in us)
+        return max(MIN_CPM, math.ceil(mx * 1.1 * 100) / 100)
+
+    async def _moved(part, aid):
+        for u in part:
+            s["bots"][u]["pack"] = aid
+            sc = s["bots"][u].get("scout")
+            if sc and cfg(s, "autodelete"):
+                await retire(s, cl, sc, "бот переехал в пачку")
+
+    for c, us in pool.items():
         us.sort(key=lambda u: (-(s["bots"][u].get("regs") or 0), s["bots"][u].get("ecpm") or 0))
-        while len(us) >= size or (us and not scouting):
+        # а) сначала дополнить неполные пачки своего класса до pack_size
+        for aid, a in live(s, "pack"):
+            if not us or a.get("cls") != c or len(a["bots"]) >= size:
+                continue
+            add, us = us[:size - len(a["bots"])], us[size - len(a["bots"]):]
+            bots = a["bots"] + add
+            cpm = max(a["cpm"], _cpm(add))
+            try:
+                await cl.edit_ad(int(aid), target={"type": "bots", "bot_ids": ["@" + x for x in bots]},
+                                 **({"cpm": cpm} if cpm != a["cpm"] else {}))
+            except Exception as e:  # noqa: BLE001
+                note(s, f"⚠️ {a['name']}: не дополнил ботами ({e}) — соберу им новую пачку")
+                us = add + us
+                continue
+            a["bots"], a["cpm"] = bots, cpm
+            note(s, f"➕ {a['name']}: +{len(add)} ботов → {len(bots)}/{size}: " + ", ".join("@" + u for u in add))
+            await _moved(add, aid)
+        # б) новые пачки: от pack_min до pack_size; когда проверка закончена — и остаток меньше pack_min
+        while len(us) >= pmin or (us and not scouting):
             part, us = us[:size], us[size:]
-            mx = max(s["bots"][u].get("found") or s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in part)
-            cpm = max(MIN_CPM, math.ceil(mx * 1.1 * 100) / 100)
+            cpm = _cpm(part)
             n = sum(1 for a in s["ads"].values() if a["kind"] == "pack") + 1
-            if money is None:
-                try:
-                    money = float((await cl.me()).get("remaining_budget") or 0)
-                except Exception:  # noqa: BLE001
-                    money = 0.0
-            if per_pack is None:  # деньги — поровну на все пачки этого прохода (не больше pack_budget, не меньше 1)
-                planned = sum(math.ceil(len(x) / size) for x in pool.values() if x) or 1
-                per_pack = min(cfg(s, "pack_budget"), math.floor(money / planned * 100) / 100)
-                if per_pack < MIN_BUDGET:
-                    per_pack = MIN_BUDGET
+            await _money()
+            if per_pack is None:  # деньги — поровну на пачки этого прохода (не больше pack_budget, не меньше 1)
+                planned = sum(max(1, math.ceil(len(x) / size)) for x in pool.values() if len(x) >= pmin) or 1
+                per_pack = max(MIN_BUDGET, min(cfg(s, "pack_budget"), math.floor(money / planned * 100) / 100))
+                if budget_mode and scouting:  # волны ещё идут — деньги в первую очередь им; пачке минимум,
+                    per_pack = MIN_BUDGET     # окупится — автопилот пополнит её сам
             pb = per_pack if money >= per_pack else 0
             if not pb:
                 note(s, f"💸 На пачку {CLS[c]} #{n} не хватило денег ({money:g}) — создаю без бюджета, пополни её сам")
             money -= pb
-            aid = await _create(s, cl, f"{CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s), s.get("uname"))
+            aid = await _create(s, cl, f"{CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s, c), s.get("uname"))
             if not aid:
                 break
-            note(s, f"📦 Пачка {CLS[c]} #{n} (своя кампания в Bedolaga): {len(part)} ботов, CPM {cpm:g} — " + ", ".join("@" + u for u in part))
-            for u in part:
-                s["bots"][u]["pack"] = aid
-                sc = s["bots"][u].get("scout")
-                if sc and cfg(s, "autodelete"):
-                    await retire(s, cl, sc, "бот переехал в пачку")
+            s["ads"][aid]["cls"] = c
+            note(s, f"📦 Пачка {CLS[c]} #{n} (своя кампания в Bedolaga): {len(part)}/{size} ботов, CPM {cpm:g} — "
+                    + ", ".join("@" + u for u in part))
+            await _moved(part, aid)
     # 3б. окупающиеся пачки — бюджет в первую очередь
     rate = (s.get("rate") or {}).get("rub")
     if cfg(s, "topup") and rate:
@@ -902,8 +941,8 @@ async def rotate(s: dict, cl) -> None:
     if time.time() - s.get("last_rotate", 0) < cfg(s, "rotate_h") * 3600:
         return
     s["last_rotate"] = time.time()
-    best = best_text(s)
-    cand = [(i, a) for i, a in live(s) if time.time() - a["created"] > 6 * 3600 and a.get("text") != best]
+    cand = [(i, a) for i, a in live(s)
+            if time.time() - a["created"] > 6 * 3600 and a.get("text") != best_text(s, a.get("cls"))]
     if not cand:
         return
 
@@ -912,6 +951,7 @@ async def rotate(s: dict, cl) -> None:
         return st["regs"] / st["spent"] if st["spent"] else 0
     cand.sort(key=lambda x: score(x[1]))
     for aid, a in cand[:max(1, len(cand) * 3 // 10)]:
+        best = best_text(s, a.get("cls"))  # пачке — лучший текст её класса
         try:
             await cl.edit_ad(int(aid), text=_text(s, best))
             note(s, f"✍️ {a['name']}: текст №{a.get('text', 0) + 1} → №{best + 1} (лучший сейчас)")

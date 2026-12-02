@@ -351,7 +351,8 @@ async def _texts(c: CallbackQuery, parts: list[str]):
     for t in s["texts"]:
         st = f"👁 {t['views']} · 👆 {t['clicks']} · 👤 {t['regs']} · 💸 {t['spent']:.2f}"
         lines.append(f"{'🏆' if t['id'] == best else ('✅' if t.get('on', True) else '⬜')} <b>№{t['id'] + 1}</b>"
-                     f"{' 💳' if t.get('src') == 'tariff' else ''} "
+                     f"{' 💳' if t.get('src') == 'tariff' else ''}"
+                     f"{({'cheap': ' 💚', 'mid': ' 💛', 'exp': ' ❤️'}).get(t.get('cls'), '')} "
                      f"{h(t['text'])}\n   {st}")
     rows = [[((("✅" if t.get("on", True) else "⬜") + f" №{t['id'] + 1}"), f"ap:tx:{pid}:{k}:{t['id']}") for t in s["texts"][i:i + 4]]
             for i in range(0, len(s["texts"]), 4)]
@@ -362,7 +363,8 @@ async def _texts(c: CallbackQuery, parts: list[str]):
     rows += [[("🔄 Пересобрать тексты из тарифов", f"ap:tt:{pid}:{k}")],
              [("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "✍️ <b>Тексты объявлений</b>\n🏆 — сейчас лучше всех приводит людей. ⬜ — выключен "
-                  "(не ставится в новые объявления).\n\n" + "\n\n".join(lines), kb(*rows))
+                  "(не ставится в новые объявления). 💚/💛/❤️ — текст для пачек этого класса "
+                  "(бюджетные — про цену, богатые — про качество), без значка — общий (разведка).\n\n" + "\n\n".join(lines), kb(*rows))
 
 
 @router.callback_query(F.data.startswith("ap:td:"))

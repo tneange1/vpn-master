@@ -129,3 +129,61 @@ def signature(o: dict) -> str:
     f = facts(o)
     raw = json.dumps({k: f.get(k) for k in ("from", "devices", "unlim", "trial", "plans")}, sort_keys=True, default=str)
     return hashlib.sha1(raw.encode()).hexdigest()[:10]
+
+
+def _yearly(plans: list[dict]) -> dict | None:
+    """Самый длинный обычный период (год и т.п.) с минимальной ценой в месяц."""
+    pl = [p for p in plans if 180 <= p["days"] < LIFETIME_DAYS]
+    if not pl:
+        return None
+    best = min(pl, key=lambda p: p["price"] / p["days"])
+    return {**best, "pm": best["price"] / best["days"] * 30}
+
+
+def _is_lte(p: dict) -> bool:
+    t = f"{p.get('name', '')} {p.get('desc', '')}".lower()
+    return "lte" in t or "мобильн" in t
+
+
+def build_classed(o: dict) -> list[tuple[str, str | None]]:
+    """Тексты с классом пачки: 'cheap' — про дешевизну, 'exp' — про качество, None — общие (и для средних).
+    'mid' — баланс цены и качества."""
+    f = facts(o)
+    if not f:
+        return []
+    plans = f["plans"]
+    out: list[tuple[str, str | None]] = [(t, None) for t in build(o)]
+    m = _rub(f["from"]) if f["from"] else None
+    # 💚 бюджетные — цена: месяц при оплате за год, самый дешёвый вход
+    y = _yearly(plans)
+    if y:
+        out.append((f"💸 VPN от {_rub(y['pm'])} ₽ в месяц при оплате за {_period(y['days'])} — всё работает, "
+                    "подключение в боте за минуту ✅", "cheap"))
+        out.append((f"🪙 {_rub(y['price'])} ₽ за {_period(y['days'])} — это {_rub(y['pm'])} ₽ в месяц. "
+                    "Стабильный VPN прямо в боте 🔑", "cheap"))
+        ly = _yearly([p for p in plans if _is_lte(p)])
+        if ly:
+            out.append((f"📶 VPN с LTE от {_rub(ly['pm'])} ₽ в месяц при оплате за {_period(ly['days'])}. "
+                        "Работает и на мобильном интернете 📱", "cheap"))
+    if f["from"] and f["from"] <= 200:
+        out.append((f"💸 VPN за {m} ₽ в месяц — дешевле чашки кофе. Ключ приходит сразу в боте ☕️", "cheap"))
+    # ❤️ богатые — качество: LTE, все страны, стабильность, «навсегда»
+    lte = [p for p in plans if _is_lte(p)]
+    if lte:
+        p = min(lte, key=lambda x: (x["days"] >= LIFETIME_DAYS, x["price"] / max(x["days"], 1)))
+        out.append((f"📶 «{p['name'][:40]}» — VPN, который работает и на мобильном интернете, и на Wi-Fi. "
+                    "Подключение в боте 🌍", "exp"))
+    out.append(("🛡 Быстрый VPN без компромиссов: стабильные серверы, высокая скорость, поддержка в боте. Подключение за минуту ⚡️", "exp"))
+    if f.get("life"):
+        out.append((f"♾ Подписка навсегда — {_rub(f['life']['price'])} ₽ один раз, без продлений и напоминаний 🔑", "exp"))
+    if f["devices"] > 1:
+        out.append((f"👨‍👩‍👧 Один ключ на всю семью — до {f['devices']} устройств, всё работает стабильно ✅", "exp"))
+    # 💛 средние — баланс
+    if m:
+        out.append((f"⚖️ Быстрый и стабильный VPN от {m} ₽ в месяц — без переплат за лишнее 🔑", "mid"))
+    seen, res = set(), []
+    for t, c in out:
+        if _ok(t) and t not in seen:
+            seen.add(t)
+            res.append((t, c))
+    return res

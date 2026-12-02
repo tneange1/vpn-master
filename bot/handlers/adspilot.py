@@ -32,7 +32,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     p, s = await ap.get(k), await P.load(k)
     if not p:
         return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
-    if s and not s["ads"]:  # ничего не создалось — можно начать заново
+    if s and not s["ads"] and s.get("mode") != "budget":  # ничего не создалось — можно начать заново
         last = "\n".join(h(x[1]) for x in s.get("log", [])[-6:])
         await db.set_setting(P.key(k), None)
         note = ((note + "\n\n") if note else "") + "Прошлый запуск не создал ни одного объявления:\n" + last
@@ -55,11 +55,20 @@ async def _view(event, pid: int, k: str, note: str | None = None):
                              [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]))
     sm = P.summary(s)
     cur = await _cur(pid)
-    rows = [("Состояние", ("▶️ работает" if s.get("on") else "⏸ на паузе") + f" · этап: {sm['stage']}"),
+    rows = [("Состояние", ("▶️ работает" if s.get("on") else "⏸ на паузе") + f" · {P.MODES.get(s.get('mode', 'full'))}"
+             + f" · этап: {sm['stage']}"),
             ("Разведка", f"{sm['scouts']} объявл."), ("Пачки", f"{sm['packs']} объявл."),
             ("Потрачено", money(sm["spent"], cur)), ("Показы / клики", f"{sm['views']} / {sm['clicks']}"),
             ("Регистрации", str(sm["regs"]) + (f" · {money(sm['cpr'], cur)}/рег" if sm["cpr"] else "")),
             ("Проверка", f"каждые {P.cfg(s, 'interval_min'):g} мин · последняя {_t(s.get('last_tick'))} UTC")]
+    if s.get("mode") == "budget":
+        w = P.wave_info(s)
+        try:
+            have = money((await client(await prof(pid)).me()).get("remaining_budget"), cur)
+        except Exception:  # noqa: BLE001
+            have = "?"
+        rows.insert(1, ("Волны", f"волна {w['wave']} из ~{w['waves']} · проверено {w['checked']} из {w['total']} · "
+                                 f"свободно {have}" + (" · ⏸ жду пополнения" if w["wait_money"] else "")))
     classes = {}
     for b in s["bots"].values():
         if b.get("cls") and b.get("bad", 0) < 2:
@@ -88,11 +97,15 @@ async def go(c: CallbackQuery, state: FSMContext):
 
 
 @form("ap_start", "🔬 Разведка", [
+    Field("mode", "Какой режим?\n💰 <b>Бюджетный</b> — волнами под свободный баланс: сколько есть денег, столько ботов "
+                  "проверяется за раз (по 1 на бота), потом следующая волна.\n🚀 <b>Полный</b> — все боты сразу "
+                  "(нужно число ботов × бюджет).", "choice",
+          choices=[("💰 Бюджетный (волны)", "budget"), ("🚀 Полный (все сразу)", "full")]),
     Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждого бота своя метка, чтобы видеть регистрации:", "choice",
           choices=_bd_choices),
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
-    Field("budget", "Бюджет разведки на <b>каждого</b> бота (маленький, например <code>1</code>; "
-                    "<code>0</code> — создать без денег, пополнишь потом):", "num"),
+    Field("budget", "Бюджет разведки на <b>каждого</b> бота (минимум Telegram — <code>1</code>; "
+                    "в полном режиме можно <code>0</code> — создать без денег):", "num", optional=True, default=1),
     Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 на 1, 3, 5, 10, 15… минуте, "
                  "пока не пойдут показы. Минимум Telegram — <code>0.10</code>:", "num", optional=True, default=0.1),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
@@ -102,6 +115,9 @@ async def start_done(event, values, ctx):
     p = await ap.get(k)
     bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
     cur = await _cur(pid)
+    budget_mode = values.get("mode") == "budget"
+    if budget_mode and float(values["budget"]) < P.MIN_BUDGET:
+        values["budget"] = P.MIN_BUDGET
     if 0 < float(values["budget"]) < P.MIN_BUDGET or float(values.get("cpm") or 0.1) < P.MIN_CPM:
         return await say(event, "❌ Бюджет объявления — 0 или от 1 (меньше Telegram не даёт положить), "
                                 "CPM — от 0.10.", kb([("🔁 Заново", f"ap:go:{pid}:{k}")]))
@@ -110,6 +126,20 @@ async def start_done(event, values, ctx):
         have = float((await client(await prof(pid)).me()).get("remaining_budget") or 0)
     except Exception:  # noqa: BLE001
         have = None
+    if budget_mode:
+        await state_put(event.from_user.id, {"pid": pid, "k": k, "values": values, "bots": bots})
+        per = float(values["budget"])
+        n = int((have or 0) // per)
+        waves = -(-len(bots) // n) if n else "?"
+        return await show(event, f"💰 <b>Бюджетный автопилот: {len(bots)} ботов волнами</b>\n\n"
+                                 f"Свободно на аккаунте: <b>{money(have, cur)}</b> → волна из <b>{min(n, len(bots))}</b> ботов "
+                                 f"по {money(per, cur)}, всего волн ≈ {waves}.\n"
+                                 "Каждый бот: CPM с 0.10 и вверх, пока не пойдут показы; класс — по цене, при которой пошли "
+                                 "(0.10 → 💚 бюджетный, до 2 → 💛 средний, выше → ❤️ дорогой). Потратил свой бюджет — "
+                                 "объявление выключается, деньги — на следующую волну. После всех волн — пачки по 10.\n"
+                                 "Тексты — из тарифов твоего Bedolaga."
+                                 + ("\n\n⚠️ Сейчас денег меньше чем на одного бота — запущу, как пополнишь." if n < 1 else ""),
+                          kb([("✅ Запустить", f"ap:go!:{pid}:{k}", "success")], [("✖️ Отмена", f"ap:v:{pid}:{k}")]))
     if have is not None and total > have:
         return await say(event, f"⛔️ На аккаунте Ads свободно <b>{money(have, cur)}</b>, а разведке нужно "
                                 f"<b>{money(total, cur)}</b> ({len(bots)} × {money(values['budget'], cur)}).\n\n"
@@ -143,11 +173,22 @@ async def go_confirm(c: CallbackQuery):
     s["url"] = (v.get("url") or "").strip()
     s["cfg"]["scout_budget"] = float(v["budget"])
     s["cfg"]["scout_cpm"] = max(P.MIN_CPM, float(v.get("cpm") or 0.1))
+    s["mode"] = v.get("mode") or "full"
     await c.answer("Создаю…")
-    await show(c, "⏳ Создаю объявления разведки — пару минут…", None)
+    await show(c, "⏳ Собираю тексты из тарифов и создаю объявления — пару минут…", None)
     cl = client(await prof(int(pid)))
+    if s.get("bd"):
+        try:
+            await P.tariff_texts(s)
+        except Exception as e:  # noqa: BLE001
+            P.note(s, f"⚠️ тарифы Bedolaga не прочитал ({e}) — тексты общие")
     try:
-        await P.start_scout(s, cl, job["bots"], v.get("start") == "pause")
+        if s["mode"] == "budget":
+            s["queue"] = [b["u"] for b in job["bots"]]
+            s["total_bots"] = len(s["queue"])
+            await P.budget_step(s, cl)
+        else:
+            await P.start_scout(s, cl, job["bots"], v.get("start") == "pause")
     except Exception as e:  # noqa: BLE001
         P.note(s, f"❌ {e}")
     s["last_tick"] = time.time()
@@ -283,13 +324,29 @@ async def texts(c: CallbackQuery):
     lines = []
     for t in s["texts"]:
         st = f"👁 {t['views']} · 👆 {t['clicks']} · 👤 {t['regs']} · 💸 {t['spent']:.2f}"
-        lines.append(f"{'🏆' if t['id'] == best else ('✅' if t.get('on', True) else '⬜')} <b>№{t['id'] + 1}</b> "
+        lines.append(f"{'🏆' if t['id'] == best else ('✅' if t.get('on', True) else '⬜')} <b>№{t['id'] + 1}</b>"
+                     f"{' 💳' if t.get('src') == 'tariff' else ''} "
                      f"{h(t['text'])}\n   {st}")
     rows = [[((("✅" if t.get("on", True) else "⬜") + f" №{t['id'] + 1}"), f"ap:tx:{pid}:{k}:{t['id']}") for t in s["texts"][i:i + 4]]
             for i in range(0, len(s["texts"]), 4)]
-    rows += [[("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
+    rows += [[("🔄 Пересобрать тексты из тарифов", f"ap:tt:{pid}:{k}")],
+             [("➕ Добавить свой текст", f"ap:ta:{pid}:{k}")], [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, "✍️ <b>Тексты объявлений</b>\n🏆 — сейчас лучше всех приводит людей. ⬜ — выключен "
                   "(не ставится в новые объявления).\n\n" + "\n\n".join(lines), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:tt:"))
+async def texts_from_tariffs(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    s = await P.load(k)
+    try:
+        msg = await P.tariff_texts(s)
+    except Exception as e:  # noqa: BLE001
+        msg = f"❌ {e}"
+    await P.save(k, s)
+    await c.answer(msg[:190], show_alert=True)
+    c.data = f"ap:tx:{pid}:{k}"
+    await texts(c)
 
 
 @router.callback_query(F.data.startswith("ap:ta:"))

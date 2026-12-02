@@ -34,6 +34,7 @@ DEFAULTS = {
     "interval_min": 10, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
+    "wave_max_h": 24, "b_cheap": 0.1, "b_mid": 2.0, "wave_views": 2000,
 }
 MIN_CPM = 0.10       # меньше Telegram Ads не принимает
 MIN_BUDGET = 1.0     # бюджет объявления после пополнения — не меньше 1
@@ -54,8 +55,13 @@ LABELS = {
     "pack_budget": ("Бюджет пачки (мин. 1)", 1, 100000),
     "rotate_h": ("Смена текстов, раз в ч", 1, 720),
     "max_scout": ("Макс. объявлений разведки", 1, 500),
+    "wave_max_h": ("Бюджетный: макс. часов на бота в волне", 1, 720),
+    "wave_views": ("Бюджетный: хватит показов на бота (0 — тратить весь бюджет)", 0, 10000000),
+    "b_cheap": ("Бюджетный: «бюджетные» — показы при CPM до", 0.1, 10000),
+    "b_mid": ("Бюджетный: «средние» — показы при CPM до", 0.1, 10000),
 }
 CLS = {"cheap": "💚 дешёвые", "mid": "💛 средние", "exp": "❤️ дорогие"}
+MODES = {"full": "🚀 полный", "budget": "💰 бюджетный"}
 
 TEXTS = [  # спокойный тон, без «Telegram», превосходных степеней и восклицаний — так проходит модерация
     "⚡️ Быстрый VPN прямо в боте: подключение за минуту, ключ приходит сразу после оплаты 🔑",
@@ -248,6 +254,114 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
     return made
 
 
+# ------------------------------------------------------------------ 💰 бюджетный режим: волны под баланс
+def _cls_by_found(s: dict, found: float) -> str:
+    return "cheap" if found <= cfg(s, "b_cheap") + 1e-9 else "mid" if found <= cfg(s, "b_mid") else "exp"
+
+
+def wave_info(s: dict) -> dict:
+    total = s.get("total_bots") or 0
+    checked = s.get("checked", 0)
+    live_w = [a for a in (s["ads"].get(x) for x in s.get("wave_ads") or []) if a and a.get("state") == "live"]
+    last_n = s.get("wave_nmax") or s.get("wave_n") or 1
+    left = len(s.get("queue") or [])
+    est = s.get("wave", 0) + (math.ceil(left / last_n) if left else 0)
+    return {"wave": s.get("wave", 0), "waves": max(est, s.get("wave", 0)), "checked": checked, "total": total,
+            "running": len(live_w), "queue": left, "wait_money": s.get("wait_money", False)}
+
+
+async def budget_step(s: dict, cl) -> None:
+    """Волна: ботов столько, сколько хватает денег по scout_budget (минимум Telegram — 1). Бот волны готов, когда
+    потратил свой бюджет, упёрся в потолок CPM без показов или вышло wave_max_h часов. Результат — в аналитику,
+    объявление выключается (деньги назад), следующая волна — на освободившиеся деньги."""
+    now = time.time()
+    avg = _avg_cpr(s)
+    for aid in list(s.get("wave_ads") or []):
+        a = s["ads"].get(aid)
+        if not a or a.get("state") != "live":
+            continue
+        st, budget = a["s"], cfg(s, "scout_budget")
+        age = now - (a.get("active_since") or a["created"])
+        spent_all = budget and (st["spent"] >= budget * 0.95 or (a.get("remaining") is not None and a["remaining"] <= 0.01
+                                                                  and st["spent"] > 0))
+        enough = cfg(s, "wave_views") and a.get("found") and st["views"] >= cfg(s, "wave_views")
+        if not (spent_all or enough or a.get("ladder_off") or age >= cfg(s, "wave_max_h") * 3600):
+            continue
+        u = a["bots"][0]
+        info = s["bots"].setdefault(u, {})
+        info.update({"found": a.get("found"), "ecpm": _ecpm(st), "regs": st["regs"], "spent": st["spent"],
+                     "views": st["views"], "clicks": st["clicks"], "done": now})
+        bad = _verdict(s, st, avg)
+        if not st["views"] or not a.get("found"):
+            info["bad"] = 2
+            why = "показов так и не было"
+        elif bad:
+            info["bad"], why = 2, "невыгодно: " + bad
+        else:
+            info["cls"] = _cls_by_found(s, a["found"])
+            why = f"{CLS[info['cls']]}: показы с CPM {a['found']:g}, 👁 {st['views']}, 👤 {st['regs']}"
+        s["checked"] = s.get("checked", 0) + 1
+        await retire(s, cl, aid, "волна: " + why)
+    running = [x for x in s.get("wave_ads") or [] if (s["ads"].get(x) or {}).get("state") == "live"]
+    if running or not s.get("queue"):
+        return
+    try:
+        have = float((await cl.me()).get("remaining_budget") or 0)
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ не узнал баланс Ads: {e}")
+        return
+    per = max(MIN_BUDGET, cfg(s, "scout_budget"))
+    n = min(int(have // per), len(s["queue"]), int(cfg(s, "max_scout")))
+    if n < 1:
+        if not s.get("wait_money"):
+            note(s, f"⏸ Пополни аккаунт Ads: свободно {have:g}, на бота нужно {per:g}. Продолжу с волны {s.get('wave', 0) + 1} сам.")
+            s["wait_money"] = True
+        return
+    s["wait_money"] = False
+    take, s["queue"] = s["queue"][:n], s["queue"][n:]
+    s["wave"] = s.get("wave", 0) + 1
+    s["wave_n"] = n
+    s["wave_nmax"] = max(n, s.get("wave_nmax") or 0)
+    note(s, f"🌊 Волна {s['wave']}: {n} ботов по {per:g} (свободно было {have:g}), в очереди ещё {len(s['queue'])}")
+    s["wave_ads"] = await start_scout(s, cl, [{"u": u} for u in take], False)
+    if len(s["wave_ads"]) < n:  # кого Ads не принял — считаем проверенными
+        s["checked"] = s.get("checked", 0) + (n - len(s["wave_ads"]))
+
+
+async def tariff_texts(s: dict) -> str:
+    """Тексты из тарифов Bedolaga: новые включаются, устаревшие (другие цены) и общие — выключаются."""
+    from . import adtexts
+    if not s.get("bd"):
+        return "Bedolaga не выбран — тексты остаются общими"
+    b = await db.get(db.Bedolaga, s["bd"])
+    o = await bd.offer(b)
+    texts = adtexts.build(o)
+    if not texts:
+        return "в Bedolaga не нашёл тарифов с ценами — тексты остаются общими"
+    sig = adtexts.signature(o)
+    have = {t["text"] for t in s["texts"]}
+    nid = max(t["id"] for t in s["texts"]) + 1
+    added = 0
+    for t in s["texts"]:
+        if t.get("src") == "tariff" and t.get("sig") != sig:
+            t["on"] = False
+        elif not t.get("src"):
+            t["on"] = False
+    for t in texts:
+        if t in have:
+            for x in s["texts"]:
+                if x["text"] == t:
+                    x.update({"on": True, "src": "tariff", "sig": sig})
+            continue
+        s["texts"].append({"id": nid, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0, "on": True,
+                           "src": "tariff", "sig": sig})
+        nid += 1
+        added += 1
+    s["tariff_sig"] = sig
+    note(s, f"✍️ Тексты из тарифов: новых {added}, всего включено {sum(1 for t in s['texts'] if t.get('on', True))}")
+    return f"✅ Из тарифов собрано текстов: {len(texts)} (новых {added}); общие и устаревшие выключены"
+
+
 async def retire(s: dict, cl, aid: str, why: str) -> None:
     """Выключить: остаток бюджета — обратно на аккаунт, пауза; удалить через 10+ минут."""
     a = s["ads"].get(aid)
@@ -329,8 +443,9 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
 async def decide(s: dict, cl) -> None:
     now = time.time()
     avg = _avg_cpr(s)
-    # 1. созревшая разведка → классы
-    for aid, a in live(s, "scout"):
+    budget_mode = s.get("mode") == "budget"
+    # 1. созревшая разведка → классы (в бюджетном режиме это делает budget_step)
+    for aid, a in ([] if budget_mode else live(s, "scout")):
         if now - a["created"] < cfg(s, "warmup_h") * 3600:
             continue
         u = a["bots"][0]
@@ -375,16 +490,32 @@ async def decide(s: dict, cl) -> None:
         if b.get("cls") and b.get("bad", 0) < 2 and u not in in_pack:
             pool.setdefault(b["cls"], []).append(u)
     scouting = bool([1 for _, a in live(s, "scout") if s["bots"].get(a["bots"][0], {}).get("cls") is None])
+    if budget_mode:
+        scouting = bool(s.get("queue")) or any((s["ads"].get(x) or {}).get("state") == "live" for x in s.get("wave_ads") or [])
+    money, per_pack = None, None
     size = int(cfg(s, "pack_size"))
-    for c, us in pool.items():
+    for c, us in ({} if budget_mode and scouting else pool).items():  # бюджетный: пачки — только после всех волн
         us.sort(key=lambda u: (-(s["bots"][u].get("regs") or 0), s["bots"][u].get("ecpm") or 0))
         while len(us) >= size or (us and not scouting):
             part, us = us[:size], us[size:]
-            mx = max(s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in part)
-            cpm = max(MIN_CPM, math.ceil(mx * 1.1 * 10) / 10)
+            mx = max(s["bots"][u].get("found") or s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in part)
+            cpm = max(MIN_CPM, math.ceil(mx * 1.1 * 100) / 100)
             n = sum(1 for a in s["ads"].values() if a["kind"] == "pack") + 1
-            aid = await _create(s, cl, f"📦 {CLS[c]} #{n}", part, cpm, cfg(s, "pack_budget"), "pack",
-                                best_text(s), s.get("uname"))
+            if money is None:
+                try:
+                    money = float((await cl.me()).get("remaining_budget") or 0)
+                except Exception:  # noqa: BLE001
+                    money = 0.0
+            if per_pack is None:  # деньги — поровну на все пачки этого прохода (не больше pack_budget, не меньше 1)
+                planned = sum(math.ceil(len(x) / size) for x in pool.values() if x) or 1
+                per_pack = min(cfg(s, "pack_budget"), math.floor(money / planned * 100) / 100)
+                if per_pack < MIN_BUDGET:
+                    per_pack = MIN_BUDGET
+            pb = per_pack if money >= per_pack else 0
+            if not pb:
+                note(s, f"💸 На пачку {CLS[c]} #{n} не хватило денег ({money:g}) — создаю без бюджета, пополни её сам")
+            money -= pb
+            aid = await _create(s, cl, f"📦 {CLS[c]} #{n}", part, cpm, pb, "pack", best_text(s), s.get("uname"))
             if not aid:
                 break
             note(s, f"📦 Пачка {CLS[c]} #{n}: {len(part)} ботов, CPM {cpm:g} — " + ", ".join("@" + u for u in part))
@@ -398,6 +529,15 @@ async def decide(s: dict, cl) -> None:
     fresh = [r["u"] for r in (p or {}).get("reserve") or [] if r["u"] not in s["bots"]]
     room = int(cfg(s, "max_scout")) - len(live(s, "scout"))
     lost = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2)
+    if budget_mode:
+        if fresh and lost and not s.get("reserve_queued"):
+            s["queue"] = (s.get("queue") or []) + fresh[:lost]
+            s["total_bots"] = (s.get("total_bots") or 0) + len(fresh[:lost])
+            s["reserve_queued"] = True
+            for u in fresh[:lost]:
+                s["bots"].setdefault(u, {})
+            note(s, f"🧰 Из резерва в очередь волн: {len(fresh[:lost])} ботов")
+        return
     if fresh and room > 0 and lost:
         take = fresh[:min(room, lost, 10)]
         for u in take:
@@ -485,6 +625,8 @@ async def cleanup(s: dict, cl) -> None:
 async def tick(s: dict, cl, force: bool = False) -> list[str]:
     n0 = len(s.get("log", []))
     await collect(s, cl)
+    if s.get("mode") == "budget":
+        await budget_step(s, cl)
     await decide(s, cl)
     await rotate(s, cl)
     await cleanup(s, cl)

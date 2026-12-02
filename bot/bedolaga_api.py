@@ -124,3 +124,54 @@ async def bot_username(b: db.Bedolaga) -> str:
     if not r.get("ok"):
         raise BdError("Telegram не принял токен бота Bedolaga")
     return r["result"]["username"]
+
+
+_OFFER_PY = """
+import asyncio, json
+from app.config import settings
+from app.database.database import AsyncSessionLocal
+async def m():
+    out = {"mode": getattr(settings, "SALES_MODE", "classic"), "tariffs": [], "classic": {}}
+    dis = str(getattr(settings, "TRIAL_DISABLED_FOR", "none"))
+    if dis not in ("telegram", "all") and int(getattr(settings, "TRIAL_DURATION_DAYS", 0) or 0) > 0 \\
+            and not getattr(settings, "TRIAL_PAYMENT_ENABLED", False):
+        out["trial"] = {"days": settings.TRIAL_DURATION_DAYS, "gb": getattr(settings, "TRIAL_TRAFFIC_LIMIT_GB", None),
+                        "devices": getattr(settings, "TRIAL_DEVICE_LIMIT", None)}
+    for d in (14, 30, 60, 90, 180, 360):
+        v = getattr(settings, f"PRICE_{d}_DAYS", None)
+        if v:
+            out["classic"][str(d)] = v / 100
+    out["classic_gb"] = getattr(settings, "DEFAULT_TRAFFIC_LIMIT_GB", None)
+    out["classic_devices"] = getattr(settings, "DEFAULT_DEVICE_LIMIT", None)
+    try:
+        from app.database.crud.tariff import get_all_tariffs
+        async with AsyncSessionLocal() as db:
+            try:
+                ts = await get_all_tariffs(db, include_inactive=False)
+            except TypeError:
+                ts = await get_all_tariffs(db)
+            for t in ts:
+                if not getattr(t, "is_active", True):
+                    continue
+                out["tariffs"].append({"name": t.name, "gb": t.traffic_limit_gb, "devices": t.device_limit,
+                                       "prices": {k: v / 100 for k, v in (t.period_prices or {}).items() if v},
+                                       "trial": bool(getattr(t, "is_trial_available", False))})
+    except Exception as e:
+        out["tariffs_error"] = str(e)[:200]
+    print("##OFFER " + json.dumps(out, ensure_ascii=False))
+asyncio.run(m())
+"""
+
+
+async def offer(b: db.Bedolaga) -> dict:
+    """Тарифы и пробный период бота Bedolaga — из его же кода внутри контейнера (в Web API тарифов нет)."""
+    s = await db.get(db.Server, b.server_id) if b.server_id else None
+    if not s:
+        raise BdError("у бота Bedolaga не привязан сервер — тарифы читать неоткуда")
+    ct = (await proxy.containers(s)).get("bot", "remnawave_bot")
+    _, out = await ssh.run(s, f"docker exec -w /app {shlex.quote(ct)} python -c {shlex.quote(_OFFER_PY)} 2>&1 | tail -n 5",
+                           timeout=90)
+    for line in out.splitlines():
+        if line.startswith("##OFFER "):
+            return json.loads(line[8:])
+    raise BdError("не прочитал тарифы: " + out.strip()[-200:])

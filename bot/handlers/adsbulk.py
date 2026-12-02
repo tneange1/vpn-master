@@ -120,6 +120,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     tiers = list(p["tiers"])
     rows = [[(f"💰 {t[:28]}: {money(p['tiers'][t], cur) if p['tiers'][t] else 'задать CPM'}", f"ads:pc:{pid}:{k}:{n}")]
             for n, t in enumerate(tiers)]
+    rows.append([("🔍 Проверить ботов" + (" ✅" if p.get("checked") else ""), f"ads:pk:{pid}:{k}")])
     rows.append([("🚀 Создать кампании по 10", f"ads:pl:{pid}:{k}", "success")])
     rows.append([("🤖 Автопилот: разведка → пачки", f"ap:v:{pid}:{k}", "primary")])
     if p.get("runs"):
@@ -128,6 +129,57 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     await show(event, (f"{note}\n\n" if note else "") + f"📦 <b>{h(p['name'])}</b>" + "\n".join(lines) +
                "\n\n<i>Совет: дорогим ботам — высокий CPM, дешёвым — низкий. Один CPM на всех = реклама уйдёт "
                "только в дешёвые боты (низкий) или сольёт бюджет на мелких (высокий).</i>", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:pk:"))
+async def check_bots(c: CallbackQuery):
+    """Каждого бота — через getTargetBot: существует ли и принимает ли его Telegram Ads.
+    Непрошедших убираю, на их место — проверенные из резерва."""
+    import time
+    _, _, pid, k = c.data.split(":")
+    p = await ap.get(k)
+    cl = client(await prof(int(pid)))
+    await c.answer("Проверяю ботов…")
+    msg = await c.message.answer(f"🔍 Проверяю {sum(len(g['bots']) for g in p['groups'])} ботов в Telegram Ads…")
+
+    async def ok(u: str) -> str | None:
+        try:
+            await cl.bot("@" + u)
+            return None
+        except AdsError as e:
+            return str(e)
+        except httpx.HTTPError as e:
+            return f"сеть: {e}"
+        finally:
+            await asyncio.sleep(0.25)
+
+    bad, swapped = [], []
+    reserve = list(p.get("reserve") or [])
+    for g in p["groups"]:
+        keep = []
+        for b in g["bots"]:
+            why = await ok(b["u"])
+            if why:
+                bad.append(f"@{b['u']} — {why}")
+                while reserve:
+                    r = reserve.pop(0)
+                    if not await ok(r["u"]):
+                        keep.append(r)
+                        swapped.append(f"@{b['u']} → @{r['u']} ({g['name']})")
+                        break
+            else:
+                keep.append(b)
+        g["bots"] = keep
+    p["groups"] = [g for g in p["groups"] if g["bots"]]
+    p["reserve"], p["checked"] = reserve, time.time()
+    await ap.save(k, p)
+    try:
+        await msg.delete()
+    except Exception:  # noqa: BLE001
+        pass
+    rep = (f"🔍 Проверка: не прошли {len(bad)}" + (":\n" + "\n".join(h(x) for x in bad[:30]) if bad else " — все боты в порядке ✅")
+           + ("\n\n🔁 Заменил из резерва:\n" + "\n".join(h(x) for x in swapped) if swapped else ""))
+    await _view(c, int(pid), k, note=rep)
 
 
 @router.callback_query(F.data.startswith("ads:pd:"))

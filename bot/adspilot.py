@@ -153,6 +153,7 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
             camp_id = (await bd.create_campaign(b, f"Ads · {name}", param)).get("id")
         except bd.BdError as e:
             note(s, f"❌ {name}: кампания Bedolaga — {e}")
+            s["_fails"] = s.get("_fails", 0) + 1
             return None
         url = f"https://t.me/{uname}?start={param}"
     if not url:
@@ -164,7 +165,9 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
                                 initial_budget=budget or None, is_paused=True if paused else None)
     except Exception as e:  # noqa: BLE001
         note(s, f"❌ {name}: Ads — {e}")
+        s["_fails"] = s.get("_fails", 0) + 1
         return None
+    s["_fails"] = 0
     aid = str(ad["ad_id"])
     s["ads"][aid] = {"kind": kind, "name": name, "bots": bots, "cpm": round(cpm, 2), "camp_id": camp_id,
                      "param": param, "text": text_id, "created": time.time(), "state": "live",
@@ -192,6 +195,10 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
             continue
         aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], x.get("cpm") or cfg(s, "scout_cpm"),
                             cfg(s, "scout_budget"), "scout", _next_text(s), uname, paused)
+        if s.get("_fails", 0) >= 3:
+            note(s, "⛔️ 3 ошибки подряд — остановил создание, чтобы не плодить мусор. Причина — в строках выше.")
+            s["_fails"] = 0
+            break
         if aid:
             s["bots"].setdefault(x["u"], {}).update({"scout": aid})
             made.append(aid)

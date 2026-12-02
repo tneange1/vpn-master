@@ -52,7 +52,44 @@ async def call(b: db.Bedolaga, method: str, path: str, body: dict | None = None)
 
 
 async def create_campaign(b: db.Bedolaga, name: str, param: str) -> dict:
-    return await call(b, "POST", "/campaigns", {"name": name[:255], "start_parameter": param, "bonus_type": "none"})
+    try:
+        return await call(b, "POST", "/campaigns", {"name": name[:255], "start_parameter": param, "bonus_type": "none"})
+    except BdError as e:
+        if "already exists" not in str(e):
+            raise
+    # Bedolaga пишет в created_by id API-токена (внешний ключ на users) → IntegrityError, и отвечает
+    # «start_parameter already exists», хотя дубля нет. Если метка правда занята — берём ту кампанию,
+    # иначе создаём кампанию их же кодом внутри контейнера бота, с created_by = NULL.
+    for c in (await campaigns(b)).values():
+        if c.get("start_parameter") == param:
+            return c
+    return await _create_inside(b, name, param)
+
+
+async def _create_inside(b: db.Bedolaga, name: str, param: str) -> dict:
+    s = await db.get(db.Server, b.server_id) if b.server_id else None
+    if not s:
+        raise BdError("Web API Bedolaga не создаёт кампанию (их баг с created_by), а сервер бота не привязан")
+    ct = (await proxy.containers(s)).get("bot", "remnawave_bot")
+    py = ("import asyncio,json,sys\n"
+          "from app.database.database import AsyncSessionLocal\n"
+          "from app.database.crud.campaign import create_campaign\n"
+          "async def m():\n"
+          " async with AsyncSessionLocal() as d:\n"
+          "  c=await create_campaign(d,name=sys.argv[1],start_parameter=sys.argv[2],bonus_type='none')\n"
+          "  print(json.dumps({'id':c.id,'start_parameter':c.start_parameter,'name':c.name}))\n"
+          "asyncio.run(m())\n")
+    cmd = (f"docker exec -w /app {shlex.quote(ct)} python -c {shlex.quote(py)} "
+           f"{shlex.quote(name[:255])} {shlex.quote(param)} 2>&1 | tail -n 3")
+    _, out = await ssh.run(s, cmd, timeout=90)
+    for line in reversed(out.strip().splitlines()):
+        try:
+            d = json.loads(line)
+            if isinstance(d, dict) and d.get("id"):
+                return d
+        except ValueError:
+            continue
+    raise BdError("не создал кампанию в Bedolaga: " + out.strip()[-200:])
 
 
 async def campaigns(b: db.Bedolaga) -> dict[int, dict]:

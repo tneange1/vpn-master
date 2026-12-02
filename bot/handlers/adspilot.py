@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery
 
 from .. import adpresets as ap
 from .. import adspilot as P
-from .. import dest
+from .. import db, dest
 from ..forms import Field, form, start_form
 from ..tgads import money
 from ..ui import Card, h, kb, say, show
@@ -32,6 +32,11 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     p, s = await ap.get(k), await P.load(k)
     if not p:
         return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
+    if s and not s["ads"]:  # ничего не создалось — можно начать заново
+        last = "\n".join(h(x[1]) for x in s.get("log", [])[-6:])
+        await db.set_setting(P.key(k), None)
+        note = ((note + "\n\n") if note else "") + "Прошлый запуск не создал ни одного объявления:\n" + last
+        s = None
     if not s:
         n = sum(len(g["bots"]) for g in p["groups"])
         return await show(event, (f"{note}\n\n" if note else "") +

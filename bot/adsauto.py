@@ -76,6 +76,9 @@ async def run_rule(r: db.AdsAuto, bot: Bot | None = None, force: bool = False) -
     try:
         a = await cl.ad(r.ad_id, target=False)
     except AdsError as e:
+        if "NOT_FOUND" in str(e):  # объявление удалили в Ads — правило убираем
+            await db.delete(r)
+            return "объявления больше нет — правило удалено"
         r.last_check, r.state = now, f"⚠️ API: {e}"
         await db.save(r)
         return r.state

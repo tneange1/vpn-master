@@ -245,6 +245,8 @@ async def tier_cpm(c: CallbackQuery, state: FSMContext):
                                              "например <code>1</code> для дешёвых или <code>10</code> для дорогих:", "num")])
 async def tier_cpm_done(event, values, ctx):
     p = await ap.get(ctx["k"])
+    if float(values["cpm"]) < 0.1:
+        return await say(event, "❌ CPM в Telegram Ads — от 0.10.", kb([("⬅️ К пресету", f"ads:pv:{ctx['pid']}:{ctx['k']}")]))
     p["tiers"][ctx["tier"]] = float(values["cpm"])
     await ap.save(ctx["k"], p)
     await _view(event, ctx["pid"], ctx["k"], note=f"✅ CPM «{h(ctx['tier'])}»: {values['cpm']}")
@@ -282,6 +284,9 @@ async def launch_done(event, values, ctx):
     text = (values.get("text") or "").strip()
     if not 1 <= len(text) <= 160:
         return await say(event, f"❌ Текст: {len(text)} символов, нужно 1–160.", kb([("🔁 Заново", f"ads:pl:{pid}:{k}")]))
+    if 0 < float(values.get("budget") or 0) < 1:
+        return await say(event, "❌ Бюджет объявления — 0 или от 1 (меньше Telegram не даёт положить).",
+                         kb([("🔁 Заново", f"ads:pl:{pid}:{k}")]))
     p["launch"] = {"text": text, "bd": values["bd"], "url": (values.get("url") or "").strip(),
                    "budget": float(values.get("budget") or 0), "daily": float(values.get("daily") or 0),
                    "paused": values.get("start") == "pause"}

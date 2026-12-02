@@ -32,9 +32,12 @@ TICK = 60
 
 DEFAULTS = {
     "interval_min": 10, "warmup_h": 24, "pack_warmup_h": 12, "kill_spent": 3.0, "kill_ratio": 2.0,
-    "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 1.0, "pack_size": 10, "pack_budget": 10.0,
-    "rotate_h": 24, "max_scout": 100, "autodelete": 1,
+    "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
+    "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
 }
+MIN_CPM = 0.10       # меньше Telegram Ads не принимает
+MIN_BUDGET = 1.0     # бюджет объявления после пополнения — не меньше 1
+LADDER = [1, 3, 5, 10, 15, 20, 30, 45, 60]  # минуты активной работы: нет показов → CPM + шаг; дальше — каждые 30 мин
 LABELS = {
     "interval_min": ("Сбор аналитики, мин", 1, 1440),
     "warmup_h": ("Разведка до решения, ч", 1, 720),
@@ -43,24 +46,26 @@ LABELS = {
     "kill_ratio": ("Невыгодно: регистрация дороже средней в ×", 1.1, 100),
     "cheap": ("Дешёвые: 1000 показов до", 0.01, 10000),
     "mid": ("Средние: 1000 показов до", 0.01, 10000),
-    "scout_budget": ("Бюджет разведки на бота", 0.1, 10000),
-    "scout_cpm": ("CPM разведки (если у группы нет своего)", 0.1, 10000),
+    "scout_budget": ("Бюджет разведки на бота (мин. 1)", 1, 10000),
+    "scout_cpm": ("Стартовый CPM разведки (мин. 0.10)", 0.1, 10000),
+    "cpm_step": ("Шаг подъёма CPM, если нет показов", 0.01, 100),
+    "cpm_max": ("Потолок CPM разведки", 0.1, 10000),
     "pack_size": ("Ботов в пачке", 2, 100),
-    "pack_budget": ("Бюджет пачки", 0.1, 100000),
+    "pack_budget": ("Бюджет пачки (мин. 1)", 1, 100000),
     "rotate_h": ("Смена текстов, раз в ч", 1, 720),
     "max_scout": ("Макс. объявлений разведки", 1, 500),
 }
 CLS = {"cheap": "💚 дешёвые", "mid": "💛 средние", "exp": "❤️ дорогие"}
 
 TEXTS = [  # спокойный тон, без «Telegram», превосходных степеней и восклицаний — так проходит модерация
-    "Быстрый VPN в боте: подключение за минуту, ключ приходит сразу после оплаты.",
-    "VPN для YouTube, соцсетей и игр. Стабильная скорость, настройка в пару касаний.",
-    "Устали от отключений VPN? Попробуйте наш сервис — всё настраивается прямо в боте.",
-    "VPN на телефон, компьютер и телевизор. Один ключ — подключение за минуту.",
-    "Современные протоколы и стабильные серверы. Подключите VPN через бота.",
-    "VPN с низким пингом для игр и стримов. Подключение занимает пару минут.",
-    "Выберите тариф, получите ключ и пользуйтесь VPN. Оплата картой в рублях.",
-    "Простой VPN без лишних приложений: ключ и инструкция приходят прямо в бот.",
+    "⚡️ Быстрый VPN прямо в боте: подключение за минуту, ключ приходит сразу после оплаты 🔑",
+    "🎬 YouTube, соцсети и игры без тормозов. VPN со стабильной скоростью — настройка в пару касаний 📲",
+    "😮‍💨 Устали от отключений VPN? Подключите наш — всё настраивается прямо в боте за минуту ✅",
+    "📱💻📺 VPN на телефон, компьютер и телевизор. Один ключ — и всё работает.",
+    "🛡 Современные протоколы и стабильные серверы. Подключите VPN через бота за пару минут 🚀",
+    "🎮 VPN с низким пингом для игр и стримов. Подключение занимает пару минут ⏱",
+    "💳 Выберите тариф, получите ключ и пользуйтесь VPN. Оплата картой в рублях 🇷🇺",
+    "✨ Простой VPN без лишних приложений: ключ и инструкция приходят прямо в бот 📩",
 ]
 
 
@@ -159,6 +164,9 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     if not url:
         note(s, f"❌ {name}: нет ссылки (ни Bedolaga, ни своей)")
         return None
+    cpm = max(MIN_CPM, cpm)
+    if budget and budget < MIN_BUDGET:
+        budget = MIN_BUDGET
     ad, err = None, None
     for _ in range(4):
         try:
@@ -226,7 +234,7 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool) -> list[str]:
             note(s, f"⛔️ @{x['u']}: Ads не принимает этого бота — пропускаю")
             s["bots"].setdefault(x["u"], {})["bad"] = 9
             continue
-        aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], x.get("cpm") or cfg(s, "scout_cpm"),
+        aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], cfg(s, "scout_cpm"),
                             cfg(s, "scout_budget"), "scout", _next_text(s), uname, paused)
         if s.get("_fails", 0) >= 3:
             note(s, "⛔️ 3 ошибки подряд — остановил создание, чтобы не плодить мусор. Причина — в строках выше.")
@@ -373,7 +381,7 @@ async def decide(s: dict, cl) -> None:
         while len(us) >= size or (us and not scouting):
             part, us = us[:size], us[size:]
             mx = max(s["bots"][u].get("ecpm") or cfg(s, "scout_cpm") for u in part)
-            cpm = math.ceil(mx * 1.1 * 10) / 10
+            cpm = max(MIN_CPM, math.ceil(mx * 1.1 * 10) / 10)
             n = sum(1 for a in s["ads"].values() if a["kind"] == "pack") + 1
             aid = await _create(s, cl, f"📦 {CLS[c]} #{n}", part, cpm, cfg(s, "pack_budget"), "pack",
                                 best_text(s), s.get("uname"))
@@ -396,6 +404,47 @@ async def decide(s: dict, cl) -> None:
             s["bots"][u] = {}
         note(s, f"🧰 Из резерва в разведку: {', '.join('@' + u for u in take)}")
         await start_scout(s, cl, [{"u": u} for u in take], False)
+
+
+async def ladder(s: dict, cl) -> None:
+    """Подбор цены разведки: объявление работает (active, есть бюджет), а показов нет — на чекпоинтах
+    1, 3, 5, 10, 15, 20, 30, 45, 60 мин (дальше каждые 30) поднимаем CPM на шаг, до потолка.
+    Первые показы — цена найдена, лестница стоп."""
+    now = time.time()
+    for aid, a in live(s, "scout"):
+        if a.get("found") or a.get("ladder_off"):
+            continue
+        try:
+            info = await cl.ad(int(aid))
+        except Exception:  # noqa: BLE001
+            continue
+        views = int(info.get("views") or 0)
+        if views > 0:
+            a["found"] = float(info.get("cpm") or a["cpm"])
+            note(s, f"🎯 {a['name']}: показы пошли при CPM {a['found']:g}")
+            continue
+        if info.get("is_paused") or info.get("status") != "active" or float(info.get("remaining_budget") or 0) <= 0:
+            a.pop("active_since", None)  # модерация/пауза/нет денег — время не считаем
+            continue
+        a.setdefault("active_since", now)
+        i = a.get("ladder_i", 0)
+        due = LADDER[i] if i < len(LADDER) else LADDER[-1] + 30 * (i - len(LADDER) + 1)
+        if (now - a["active_since"]) / 60 < due:
+            continue
+        cur = float(info.get("cpm") or a["cpm"])
+        new = round(min(cfg(s, "cpm_max"), cur + cfg(s, "cpm_step")), 2)
+        a["ladder_i"] = i + 1
+        if new <= cur:
+            a["ladder_off"] = True
+            note(s, f"🪜 {a['name']}: CPM {cur:g} — потолок, показов нет")
+            continue
+        try:
+            await cl.edit_ad(int(aid), cpm=new)
+            a["cpm"] = new
+            note(s, f"🪜 {a['name']}: {due} мин без показов → CPM {cur:g} → {new:g}")
+        except Exception as e:  # noqa: BLE001
+            note(s, f"⚠️ {a['name']}: CPM не поднялся — {e}")
+        await asyncio.sleep(0.2)
 
 
 async def rotate(s: dict, cl) -> None:
@@ -453,18 +502,24 @@ async def loop(bot: Bot) -> None:
                 s = await load(k)
                 if not s or not s.get("on"):
                     continue
-                if time.time() - s.get("last_tick", 0) < cfg(s, "interval_min") * 60 - 5:
+                full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5
+                climbing = any(not a.get("found") and not a.get("ladder_off") for _, a in live(s, "scout"))
+                if not full and not climbing:
                     continue
                 try:
                     cl = client(await prof(s["pid"]))
-                    lines = await tick(s, cl)
+                    n0 = len(s.get("log", []))
+                    await ladder(s, cl)
+                    lines = [x[1] for x in s["log"][n0:]]
+                    if full:
+                        lines += await tick(s, cl)
                 except Exception as e:  # noqa: BLE001
                     log.exception("автопилот %s", k)
                     note(s, f"⚠️ сбой тика: {e}")
                     s["last_tick"] = time.time()
                     lines = []
                 await save(k, s)
-                lines = [x for x in lines if not x.startswith("🏷")]
+                lines = [x for x in lines if not x.startswith(("🏷", "🪜", "🎯"))]  # мелочь — только в лог
                 if lines:
                     p = await ap.get(k)
                     try:

@@ -934,9 +934,18 @@ async def ads_auto(c: CallbackQuery):
 
 async def _auto_screen(event, p: db.AdsProfile, aid: int, note: str | None = None):
     from .. import adsauto
-    a = await client(p).ad(aid, target=False)
-    cur = a.get("currency")
     r = await _rule(p.id, aid)
+    try:
+        a = await client(p).ad(aid, target=False)
+    except AdsError as e:
+        if "NOT_FOUND" not in str(e):
+            raise
+        if r:  # объявление удалено в Ads — правило больше не нужно
+            await db.delete(r)
+        return await show(event, f"🗑 Объявления #{aid} в Telegram Ads больше нет — "
+                                 + ("правило авто-CPM для него удалил." if r else "настраивать нечего."),
+                          kb([("🤖 Автоматизация", f"ads:axl:{p.id}"), ("👤 К профилю", f"ads:p:{p.id}")]))
+    cur = a.get("currency")
     rows = [("Объявление", a.get("title")), ("Сейчас CPM", money(a.get("cpm"), cur)),
             ("Статус", STATUS.get(a.get("status"), a.get("status"))), ("—",)]
     if r:
@@ -1043,6 +1052,8 @@ async def ads_auto_act(c: CallbackQuery):
     else:
         await db.delete(r)
         await c.answer("Удалено")
+        return await show(c, "🗑 Правило авто-CPM удалено.",
+                          kb([("🤖 Автоматизация", f"ads:axl:{pid}")]))
     await _auto_screen(c, p, aid, note=note)
 
 

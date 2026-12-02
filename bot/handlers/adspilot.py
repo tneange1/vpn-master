@@ -42,7 +42,8 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         return await show(event, (f"{note}\n\n" if note else "") +
                           f"🤖 <b>Автопилот · {h(p['name'])}</b>\n\n"
                           f"1. <b>Разведка</b>: каждый из {n} ботов — своё объявление и своя метка Bedolaga, маленький бюджет.\n"
-                          "2. Каждые 10 мин — показы, клики, траты, регистрации по каждому боту.\n"
+                          "2. Цена: старт с CPM 0.10; нет показов на 1, 3, 5, 10, 15… минуте — +0.10, пока не пойдут.\n"
+                          "Каждые 10 мин — показы, клики, траты, регистрации по каждому боту.\n"
                           "3. Через сутки бот раскладывает ботов: 💚 дешёвые (1000 показов ≤ 1), 💛 средние (≤ 3), "
                           "❤️ дорогие; невыгодных (потратил > 3 без регистраций или регистрация вдвое дороже средней) — убирает.\n"
                           "4. Хороших собирает в <b>пачки по 10</b> со своим CPM и одинаковым бюджетом, разведку выключает "
@@ -92,8 +93,8 @@ async def go(c: CallbackQuery, state: FSMContext):
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
     Field("budget", "Бюджет разведки на <b>каждого</b> бота (маленький, например <code>1</code>; "
                     "<code>0</code> — создать без денег, пополнишь потом):", "num"),
-    Field("cpm", "CPM разведки для ботов, у группы которых в пресете нет своего (например <code>1</code>):", "num",
-          optional=True, default=1),
+    Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 на 1, 3, 5, 10, 15… минуте, "
+                 "пока не пойдут показы. Минимум Telegram — <code>0.10</code>:", "num", optional=True, default=0.1),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
 ])
 async def start_done(event, values, ctx):
@@ -101,6 +102,9 @@ async def start_done(event, values, ctx):
     p = await ap.get(k)
     bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
     cur = await _cur(pid)
+    if 0 < float(values["budget"]) < P.MIN_BUDGET or float(values.get("cpm") or 0.1) < P.MIN_CPM:
+        return await say(event, "❌ Бюджет объявления — 0 или от 1 (меньше Telegram не даёт положить), "
+                                "CPM — от 0.10.", kb([("🔁 Заново", f"ap:go:{pid}:{k}")]))
     total = float(values["budget"]) * len(bots)
     try:
         have = float((await client(await prof(pid)).me()).get("remaining_budget") or 0)
@@ -115,7 +119,8 @@ async def start_done(event, values, ctx):
     await state_put(event.from_user.id, {"pid": pid, "k": k, "values": values, "bots": bots})
     await show(event, f"🔬 <b>Разведка: {len(bots)} объявлений</b>\n\n"
                       f"Бюджет: {money(values['budget'], cur)} × {len(bots)} = <b>{money(total, cur)}</b> с баланса аккаунта.\n"
-                      f"CPM: по группам пресета, где не задан — {values.get('cpm') or 1}.\n"
+                      f"CPM: старт {values.get('cpm') or 0.1:g}, +{P.DEFAULTS['cpm_step']:g} на 1, 3, 5, 10, 15… мин без показов "
+                      f"(потолок {P.DEFAULTS['cpm_max']:g}).\n"
                       "Создание займёт пару минут (проверка каждого бота в Ads).",
                kb([("✅ Запустить", f"ap:go!:{pid}:{k}", "success")], [("✖️ Отмена", f"ap:v:{pid}:{k}")]))
 
@@ -137,7 +142,7 @@ async def go_confirm(c: CallbackQuery):
     s = P.new_state(int(pid), k, int(v["bd"]) if v["bd"] != "url" else None)
     s["url"] = (v.get("url") or "").strip()
     s["cfg"]["scout_budget"] = float(v["budget"])
-    s["cfg"]["scout_cpm"] = float(v.get("cpm") or 1)
+    s["cfg"]["scout_cpm"] = max(P.MIN_CPM, float(v.get("cpm") or 0.1))
     await c.answer("Создаю…")
     await show(c, "⏳ Создаю объявления разведки — пару минут…", None)
     cl = client(await prof(int(pid)))

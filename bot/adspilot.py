@@ -1528,7 +1528,7 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
         s["rate"] = {k_: r.get(k_) for k_ in ("usd", "rub", "src", "t", "err")}
     except Exception:  # noqa: BLE001
         pass
-    if time.time() - s.get("_last_sync", 0) > 3600:  # сверка с Ads и чистка дублей — сами, раз в час
+    if time.time() - s.get("_last_sync", 0) > 900:  # сверка с Ads и чистка дублей — сами, раз в 15 минут
         s["_last_sync"] = time.time()
         try:
             await dedupe(s, cl)

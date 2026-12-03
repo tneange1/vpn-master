@@ -357,16 +357,15 @@ async def wave_size(c: CallbackQuery):
         s["cfg"]["wave_size"] = int(parts[4])
         P.note(s, f"🌊 Волна разведки: {parts[4]} ботов")
         msg = f"🌊 Волна: {parts[4]} ботов за раз"
-        if s.get("on"):  # больше, чем сейчас идёт — добрать сразу
-            await c.answer("Добираю ботов в волну…")
-            try:
-                cl = client(await prof(int(pid)))
+        await c.answer("Проверяю волну…")
+        try:
+            cl = client(await prof(int(pid)))
+            d = await P.dedupe(s, cl)  # сначала убрать дубли, потом считать, сколько добрать
+            if s.get("on"):  # больше, чем сейчас идёт — добрать сразу
                 msg = await P.grow_wave(s, cl)
-                d = await P.dedupe(s, cl)  # если раньше успели наплодить дубли — убрать
-                if "нашёл" in d:
-                    msg += "\n" + d
-            except Exception as e:  # noqa: BLE001
-                msg += f"\n⚠️ не добрал: {h(e)}"
+            msg += "\n" + d
+        except Exception as e:  # noqa: BLE001
+            msg += f"\n⚠️ {h(e)}"
         await P.save(k, s)
         return await _view(c, int(pid), k, note=msg)
     cur = int(P.cfg(s, "wave_size"))
@@ -387,7 +386,7 @@ async def del_menu(c: CallbackQuery):
                   "Пачку отдельно — в «📊 Пачки» → пачка. Бота отдельно — кнопка ниже.",
                kb([("🔁 Пересоздать разведку", f"ap:dx:{i}:sr")],
                   [("🗑 Удалить разведку (все волновые)", f"ap:dx:{i}:sd")],
-                  [("🚫 Убрать бота…", f"ap:bl:{i}")],
+                  [("🚫 Убрать бота…", f"ap:bl:{i}"), ("🧹 Убрать дубли", f"ap:dd:{i}")],
                   [("🔁 Удалить всё и пересоздать", f"ap:rb:{i}")],
                   [("💣 Удалить ВСЁ в Ads + Bedolaga", f"ap:dx:{i}:pa", "danger")],
                   [("⬅️ Автопилот", f"ap:v:{i}")]))
@@ -548,6 +547,7 @@ async def stop(c: CallbackQuery):
 
 
 @router.callback_query(F.data.startswith("ap:dd:"))
+@locked
 async def dedupe(c: CallbackQuery):
     parts = c.data.split(":")
     pid, k = parts[2], parts[3]

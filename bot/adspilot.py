@@ -134,8 +134,10 @@ async def load(k: str) -> dict | None:
                                                       "big_step", "big_after_min", "stall_min", "b_cheap", "b_mid",
                                                       "pack_min", "pack_size", "wave_size", "hold")})
         s["mode"] = "budget"
+    if s and s.get("cfg_v", 0) < 5:  # цена бота из разведки не записывалась в волнах — восстановить
+        reclassify(s)
     if s:
-        s["cfg_v"] = max(4, s.get("cfg_v", 0))
+        s["cfg_v"] = max(5, s.get("cfg_v", 0))
     return s
 
 
@@ -144,7 +146,7 @@ async def save(k: str, s: dict) -> None:
 
 
 def new_state(pid: int, k: str, bd_id: int | None) -> dict:
-    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 4, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
+    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 5, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
             "ads": {}, "bots": {}, "texts": [{"id": i, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0,
                                                "on": True} for i, t in enumerate(TEXTS)],
             "log": [], "hist": {}, "last_tick": 0, "last_rotate": time.time(), "pool": []}
@@ -804,7 +806,25 @@ async def switch_mode(s: dict, cl, mode: str) -> str:
 
 # ------------------------------------------------------------------ 💰 бюджетный режим: волны под баланс
 def _cls_by_found(s: dict, found: float) -> str:
-    return "cheap" if found <= cfg(s, "b_cheap") + 1e-9 else "mid" if found <= cfg(s, "b_mid") else "exp"
+    return "cheap" if found <= cfg(s, "b_cheap") + 1e-9 else "mid" if found < cfg(s, "b_mid") - 1e-9 else "exp"
+
+
+def reclassify(s: dict) -> int:
+    """Новые границы классов: проверенные боты, которые ждут пачку, — по своей найденной цене в новый класс."""
+    n = 0
+    seen = {}  # цена из разведки, если у бота её не записали (старые версии)
+    for a in s["ads"].values():
+        if a["kind"] == "scout" and a.get("found") and a["bots"]:
+            seen[a["bots"][0]] = max(seen.get(a["bots"][0], 0), float(a["found"]))
+    for u, b in s["bots"].items():
+        if not b.get("found") and seen.get(u):
+            b["found"] = seen[u]
+        if b.get("cls") and b.get("found") and not b.get("pack") and b.get("bad", 0) < 2:
+            c = _cls_by_found(s, float(b["found"]))
+            if c != b["cls"]:
+                b["cls"] = c
+                n += 1
+    return n
 
 
 def wave_info(s: dict) -> dict:
@@ -850,7 +870,7 @@ async def budget_step(s: dict, cl) -> None:
         elif bad:
             info["bad"], why = 2, "невыгодно: " + bad
         else:
-            info["cls"] = _cls_by_found(s, a["found"])
+            info["cls"], info["found"] = _cls_by_found(s, a["found"]), a["found"]
             why = (f"{CLS[info['cls']]}: показы с CPM {a['found']:g}, 👁 {st['views']}, кликов {st['clicks']}, "
                    f"👤 {st['regs']} — цену запомнил, жду пачку")
             if cfg(s, "keep_topup"):  # рабочий — не выключаем: докидываем и ждём, пока наберётся пачка

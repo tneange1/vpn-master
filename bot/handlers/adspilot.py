@@ -310,7 +310,51 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
                   [((("✅ " if d == x else "") + f"{x}%/день"), f"ap:pbg:{pid}:{k}:d:{x}") for x in (40, 50)]
                   + [(("✅ " if d not in (0, 20, 30, 40, 50) else "") + "✏️ Своё"
                       + (f" ({d:g}%)" if d not in (0, 20, 30, 40, 50) else ""), f"ap:pbg:{pid}:{k}:d:own")],
+                  [(f"🏷 Классы пачек: 💚 до {P.cfg(s, 'b_cheap'):g} · ❤️ от {P.cfg(s, 'b_mid'):g}", f"ap:cls:{pid}:{k}")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+def _cls_text(s: dict) -> str:
+    lo, hi = P.cfg(s, "b_cheap"), P.cfg(s, "b_mid")
+    pool: dict[str, int] = {}
+    for b in s["bots"].values():
+        if b.get("cls") and b.get("bad", 0) < 2:
+            pool[b["cls"]] = pool.get(b["cls"], 0) + 1
+    return ("🏷 <b>Классы пачек</b> — по цене (CPM), при которой у бота пошли показы\n\n"
+            f"💚 бюджетные — до <b>{lo:g}</b> TON ({pool.get('cheap', 0)} ботов)\n"
+            f"💛 средние — дороже {lo:g}, но меньше <b>{hi:g}</b> TON ({pool.get('mid', 0)} ботов)\n"
+            f"❤️ богатые — от {hi:g} TON и выше ({pool.get('exp', 0)} ботов)\n\n"
+            "Пачка собирается из 10 ботов одного класса. Поменяешь границы — проверенные боты, которые ещё ждут "
+            "пачку, сразу пересортируются. Уже собранные пачки не трогаю.")
+
+
+@router.callback_query(F.data.startswith("ap:cls:"))
+async def classes(c: CallbackQuery, state: FSMContext):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) > 4:
+        return await start_form(c, state, "ap_cls", ctx={"pid": int(pid), "k": k, "what": parts[4]})
+    s = await P.load(k)
+    await show(c, _cls_text(s), kb([(f"💚 Бюджетные до: {P.cfg(s, 'b_cheap'):g}", f"ap:cls:{pid}:{k}:b_cheap")],
+                                   [(f"❤️ Богатые от: {P.cfg(s, 'b_mid'):g}", f"ap:cls:{pid}:{k}:b_mid")],
+                                   [("⬅️ Пачка", f"ap:pbg:{pid}:{k}")]))
+
+
+@form("ap_cls", "🏷 Граница класса", [Field("v", "Цена CPM в TON (например <code>1</code> или <code>4</code>):", "num")])
+async def classes_done(event, values, ctx):
+    v = float(values["v"])
+    back = kb([("🏷 Классы", f"ap:cls:{ctx['pid']}:{ctx['k']}")])
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        lo, hi = P.cfg(s, "b_cheap"), P.cfg(s, "b_mid")
+        lo, hi = (v, hi) if ctx["what"] == "b_cheap" else (lo, v)
+        if not 0 < lo < hi:
+            return await say(event, f"❌ Бюджетные ({lo:g}) должны быть дешевле богатых ({hi:g}).", back)
+        s["cfg"]["b_cheap"], s["cfg"]["b_mid"] = lo, hi
+        moved = P.reclassify(s)
+        P.note(s, f"🏷 Классы: 💚 до {lo:g}, 💛 меньше {hi:g}, ❤️ от {hi:g}" + (f" — пересортировал {moved} ботов" if moved else ""))
+        await P.save(ctx["k"], s)
+    await say(event, _cls_text(s) + (f"\n\n✅ Пересортировал ботов: {moved}" if moved else ""), back)
 
 
 @form("ap_pbown", "📦 Бюджет пачки", [Field("v", "Сколько TON выделять на новую пачку (минимум 1):", "num")])

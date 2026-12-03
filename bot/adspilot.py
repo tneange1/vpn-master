@@ -1562,6 +1562,14 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
     return [x[1] for x in s["log"][n0:]]
 
 
+_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def lock(k: str) -> asyncio.Lock:
+    """Один автопилот — одна запись состояния за раз (иначе повторные нажатия плодят дубли объявлений)."""
+    return _LOCKS.setdefault(str(k), asyncio.Lock())
+
+
 async def _prof_of(s: dict, k: str):
     """Профиль Ads автопилота. Профиль удалили/пересоздали (новый токен) — переезжаем на единственный оставшийся."""
     p = await db.get(db.AdsProfile, int(s["pid"]))
@@ -1587,38 +1595,39 @@ async def loop(bot: Bot) -> None:
     while True:
         try:
             for k in list((await ap.all_()).keys()):
-                s = await load(k)
-                if s and (s.get("purge") or (not s.get("on") and any(a.get("state") == "retiring"
-                                                                         for a in s["ads"].values()))) \
-                        and time.time() - s.get("_last_clean", 0) > 120:
-                    s["_last_clean"] = time.time()  # выключенный автопилот всё равно доудаляет выключенные объявления
+                async with lock(k):  # кнопки и автопилот не пишут состояние одновременно
+                    s = await load(k)
+                    if s and (s.get("purge") or (not s.get("on") and any(a.get("state") == "retiring"
+                                                                             for a in s["ads"].values()))) \
+                            and time.time() - s.get("_last_clean", 0) > 120:
+                        s["_last_clean"] = time.time()  # выключенный автопилот всё равно доудаляет выключенные объявления
+                        try:
+                            cl_ = client(await _prof_of(s, k))
+                            await purge_tick(s, cl_)
+                            await cleanup(s, cl_)
+                        except Exception:  # noqa: BLE001
+                            log.exception("чистка %s", k)
+                        await save(k, s)
+                    if not s or not s.get("on"):
+                        continue
+                    full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5
+                    climbing = any(not a.get("locked") and not a.get("ladder_off")
+                                   for _, a in live(s) if a["kind"] == "scout" or a.get("ladder"))
+                    if not full and not climbing:
+                        continue
                     try:
-                        cl_ = client(await _prof_of(s, k))
-                        await purge_tick(s, cl_)
-                        await cleanup(s, cl_)
-                    except Exception:  # noqa: BLE001
-                        log.exception("чистка %s", k)
+                        cl = client(await _prof_of(s, k))
+                        n0 = len(s.get("log", []))
+                        await ladder(s, cl)
+                        lines = [x[1] for x in s["log"][n0:]]
+                        if full:
+                            lines += await tick(s, cl)
+                    except Exception as e:  # noqa: BLE001
+                        log.exception("автопилот %s", k)
+                        note(s, f"⚠️ сбой тика: {e}")
+                        s["last_tick"] = time.time()
+                        lines = []
                     await save(k, s)
-                if not s or not s.get("on"):
-                    continue
-                full = time.time() - s.get("last_tick", 0) >= cfg(s, "interval_min") * 60 - 5
-                climbing = any(not a.get("locked") and not a.get("ladder_off")
-                               for _, a in live(s) if a["kind"] == "scout" or a.get("ladder"))
-                if not full and not climbing:
-                    continue
-                try:
-                    cl = client(await _prof_of(s, k))
-                    n0 = len(s.get("log", []))
-                    await ladder(s, cl)
-                    lines = [x[1] for x in s["log"][n0:]]
-                    if full:
-                        lines += await tick(s, cl)
-                except Exception as e:  # noqa: BLE001
-                    log.exception("автопилот %s", k)
-                    note(s, f"⚠️ сбой тика: {e}")
-                    s["last_tick"] = time.time()
-                    lines = []
-                await save(k, s)
                 lines = [x for x in lines if not x.startswith(("🏷", "🪜", "🎯"))]  # мелочь — только в лог
                 if lines:
                     p = await ap.get(k)

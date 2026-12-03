@@ -120,14 +120,14 @@ async def ads_profile(c: CallbackQuery):
         ("💰 Свободно", money(a.get("remaining_budget"), cur)),
         ("📢 На объявлениях", money(a.get("ads_budget"), cur)),
         ("💸 Потрачено всего", money(a.get("spent_budget"), cur)),
-    ], note="Работаю со связанным аккаунтом" if p.account_id else None)
+    ])
     i = p.id
     await show(c, "", kb(
         [("📋 Объявления", f"ads:l:{i}:0"), ("➕ Новое объявление", f"ads:c:{i}", "success")],
         [("📊 Статистика", f"ads:st:{i}:7"), ("💸 Транзакции", f"ads:tx:{i}")],
-        [("👥 Аккаунты", f"ads:ac:{i}"), ("🎯 Аудитории", f"ads:au:{i}")],
-        [("📦 Пресеты таргета → кампании", f"ads:pr:{i}", "primary")],
-        [("🤖 Автоматизация", f"ads:axl:{i}"), ("⚙️ Профиль", f"ads:set:{i}")],
+        [("🎯 Аудитории", f"ads:au:{i}"), ("💱 Курс TON", f"ap:fx:{i}:-")],
+        [("🤖 Автопилот (пресеты ботов)", f"ads:pr:{i}", "primary")],
+        [("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
         [("⬅️ Профили", "ads")]), card=card)
 
 
@@ -171,7 +171,7 @@ async def ads_tok_done(event, values, ctx):
 async def ads_pdel(c: CallbackQuery):
     p = await prof(c.data.split(":")[2])
     await show(c, f"🗑 Удалить профиль <b>{h(p.name)}</b> из бота?\nВ самом Telegram Ads ничего не удалится.",
-               kb([("🗑 Удалить", f"ads:pdel!:{p.id}", "danger"), ("✖️ Нет", f"ads:set:{p.id}")]))
+               kb([("🗑 Удалить", f"ads:pdel!:{p.id}", "danger"), ("✖️ Нет", f"ads:p:{p.id}")]))
 
 
 @router.callback_query(F.data.startswith("ads:pdel!:"))

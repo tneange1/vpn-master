@@ -62,9 +62,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
             ("Регистрации", str(sm["regs"]) + (f" · {money(sm['cpr'], cur)}/рег" if sm["cpr"] else "")),
             ("Покупки (Bedolaga)", f"{sm['paid']}" + (f" · {money(sm['cpp'], cur)}/покупку" if sm["cpp"] else "")
              + (f" · доход {sm['revenue']:,.0f} ₽".replace(",", " ") if sm["revenue"] else "")),
-            ("Разведка до решения", f"{P.cfg(s, 'warmup_h'):g} ч"),
+            ("Подбор цены", f"с 0.10: нет показов +0.10 раз в {P.cfg(s, 'every_min'):g} мин (30+ мин — +{P.cfg(s, 'big_step'):g}), "
+                            f"пошли — −0.10, пропали — назад и держим"),
             ("Проверка", f"каждые {P.cfg(s, 'interval_min'):g} мин · последняя {_t(s.get('last_tick'))} UTC")]
-    if s.get("mode") == "budget":
+    if True:
         w = P.wave_info(s)
         try:
             have = money((await client(await prof(pid)).me()).get("remaining_budget"), cur)
@@ -73,8 +74,6 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         rows.insert(1, ("Волны", f"волна {w['wave']} из ~{w['waves']} · проверено {w['checked']} из {w['total']} · "
                                  f"свободно {have}" + (" · ⏸ жду пополнения" if w["wait_money"] else "")
                                  + (f" · 💤 в АФК {w['afk']}" if w.get("afk") else "")))
-    pr = P.preset_of(s)
-    rows.insert(1, ("Подбор цены", P.PRESETS[pr][0] if pr else "свой (⚙️ Правила)"))
     rt = s.get("rate") or {}
     if rt.get("rub"):
         rows.append(("Курс TON", f"{rt['rub']:.1f} ₽" + (f" · ${rt['usd']:.2f}" if rt.get("usd") else "")
@@ -90,22 +89,20 @@ async def _view(event, pid: int, k: str, note: str | None = None):
             classes[b["cls"]] = classes.get(b["cls"], 0) + 1
     if classes:
         rows.append(("Классы", ", ".join(f"{P.CLS[c]}: {n}" for c, n in classes.items())))
-    bad = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2)
-    if bad:
-        rows.append(("Выбыли", str(bad)))
+    bad = sum(1 for b in s["bots"].values() if b.get("bad", 0) >= 2 and not b.get("cool_until") and not b.get("removed"))
+    cool = sum(1 for b in s["bots"].values() if b.get("cool_until"))
+    if bad or cool:
+        rows.append(("Выбыли", f"{bad}" + (f" · 🧊 в холде {cool}" if cool else "")))
     i = f"{pid}:{k}"
     await show(event, "", kb(
         [("⏸ Выключить" if s.get("on") else "▶️ Включить", f"ap:on:{i}"),
-         ("🔀 → 🚀 полный" if s.get("mode") == "budget" else "🔀 → 💰 волнами", f"ap:md:{i}")],
-        [("📊 Пачки", f"ap:pk:{i}"), ("📦 Объявления", f"ap:ads:{i}")],
-        [("📜 Лог решений", f"ap:log:{i}"), ("✍️ Тексты", f"ap:tx:{i}")],
-        [("🎛 Пресет: " + (P.PRESETS[pr][0].split(" — ")[0] if pr else "свой"), f"ap:pr:{i}"),
-         ("⏱ Разведка: " + f"{P.cfg(s, 'warmup_h'):g} ч", f"ap:wu:{i}")],
+         (f"🌊 Волна: {P.cfg(s, 'wave_size'):g} ботов", f"ap:ws:{i}")],
+        [("📊 Пачки", f"ap:pk:{i}"), ("🔬 Разведка", f"ap:ads:{i}")],
+        [("✍️ Тексты", f"ap:tx:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
         [("📅 В день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
-         ("↩️ CPM на 0.10", f"ap:rc:{i}")],
-        [("⚙️ Правила", f"ap:cfg:{i}"), ("💱 Курс TON", f"ap:fx:{i}")],
+         ("💱 Курс TON", f"ap:fx:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
-        [("🗑 Удалить всё и пересоздать", f"ap:rb:{i}", "danger")],
+        [("🗑 Удалить / пересоздать", f"ap:del:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
         card=Card(f"🤖 Автопилот · {p['name']}", rows, note=note))
 
@@ -118,26 +115,14 @@ async def go(c: CallbackQuery, state: FSMContext):
 
 
 @form("ap_start", "🔬 Разведка", [
-    Field("mode", "Какой режим?\n💰 <b>Бюджетный</b> — волнами под свободный баланс: сколько есть денег, столько ботов "
-                  "проверяется за раз (по 1 на бота), потом следующая волна.\n🚀 <b>Полный</b> — все боты сразу "
-                  "(нужно число ботов × бюджет).", "choice",
-          choices=[("💰 Бюджетный (волны)", "budget"), ("🚀 Полный (все сразу)", "full")]),
-    Field("afk", "Создать объявления на всех ботов сразу, но в 💤 АФК (пауза, без денег)? Волна будит своих, "
-                 "остальные ждут. Так все объявления уже пройдут модерацию заранее.", "choice",
-          choices=[("💤 Да, все сразу в АФК", "1"), ("🌊 Нет, создавать по волнам", "0")],
-          when=lambda v: v.get("mode") == "budget"),
-    Field("preset", "🎛 Как часто подбирать цену?\nНет показов → CPM +0.10, пошли — −0.10 шаг за шагом, пропали — "
-                    "назад на прошлую цену.", "choice",
-          choices=[(lab, x) for x, (lab, _) in P.PRESETS.items()]),
     Field("bd", "Куда ведёт кнопка? Бот Bedolaga — на каждого бота своя метка, чтобы видеть регистрации:", "choice",
           choices=_bd_choices),
     Field("url", "Ссылка (t.me/… или сайт):", when=lambda v: v.get("bd") == "url"),
-    Field("budget", "Бюджет разведки на <b>каждого</b> бота (минимум Telegram — <code>1</code>; "
-                    "в полном режиме можно <code>0</code> — создать без денег):", "num", optional=True, default=1),
-    Field("warmup", "⏱ Сколько часов разведки до решения по боту (класс, выключить невыгодного)?", "choice",
-          choices=[(f"{h_} ч", str(h_)) for h_ in P.WARMUPS], when=lambda v: v.get("mode") == "full"),
-    Field("cpm", "Стартовый CPM разведки — с него бот поднимает цену на 0.10 по выбранному пресету, "
-                 "пока не пойдут показы. Минимум Telegram — <code>0.10</code>:", "num", optional=True, default=0.1),
+    Field("budget", "Бюджет разведки на <b>каждого</b> бота, TON (минимум Telegram — <code>1</code>):", "num",
+          optional=True, default=1),
+    Field("wave", "Сколько ботов в одной волне разведки? (например <code>10</code>)", "num", optional=True, default=10),
+    Field("daily", "Дневной лимит разведки, % от бюджета (0–100). 1 TON и 40% → тратит до 0.40, потом решение "
+                   "по боту, остаток — на аккаунт:", "num", optional=True, default=40),
     Field("start", "Запуск после модерации:", "choice", choices=[("▶️ Сразу", "run"), ("⏸ На паузе (проверю сам)", "pause")]),
 ])
 async def start_done(event, values, ctx):
@@ -145,8 +130,9 @@ async def start_done(event, values, ctx):
     p = await ap.get(k)
     bots = [{"u": b["u"], "cpm": p["tiers"].get(g["tier"])} for g in p["groups"] for b in g["bots"]]
     cur = await _cur(pid)
-    budget_mode = values.get("mode") == "budget"
-    if budget_mode and float(values["budget"]) < P.MIN_BUDGET:
+    values["mode"], values["cpm"] = "budget", P.MIN_CPM  # один режим — волнами; CPM всегда с 0.10
+    budget_mode = True
+    if float(values["budget"]) < P.MIN_BUDGET:
         values["budget"] = P.MIN_BUDGET
     if 0 < float(values["budget"]) < P.MIN_BUDGET or float(values.get("cpm") or 0.1) < P.MIN_CPM:
         return await say(event, "❌ Бюджет объявления — 0 или от 1 (меньше Telegram не даёт положить), "
@@ -159,16 +145,16 @@ async def start_done(event, values, ctx):
     if budget_mode:
         await state_put(event.from_user.id, {"pid": pid, "k": k, "values": values, "bots": bots})
         per = float(values["budget"])
-        n = int((have or 0) // per)
+        n = min(int((have or 0) // per), int(float(values.get("wave") or 10)))
         waves = -(-len(bots) // n) if n else "?"
-        return await show(event, f"💰 <b>Бюджетный автопилот: {len(bots)} ботов волнами</b>\n\n"
+        return await show(event, f"🌊 <b>Автопилот: {len(bots)} ботов волнами</b>\n\n"
                                  f"Свободно на аккаунте: <b>{money(have, cur)}</b> → волна из <b>{min(n, len(bots))}</b> ботов "
                                  f"по {money(per, cur)}, всего волн ≈ {waves}.\n"
-                                 "Каждый бот: CPM с 0.10 и вверх, пока не пойдут показы; класс — по цене, при которой пошли "
-                                 "(до 0.50 → 💚 бюджетный, до 3 → 💛 средний, выше → ❤️ богатый). Как набрал "
-                                 f"{P.DEFAULTS['scout_views']} показов или потратил {P.DEFAULTS['scout_spend_pct']}% бюджета — разведка выключается, "
-                                 "остаток на аккаунт, цена запоминается. Кликов почти нет — накрутка, в пачку не берём. "
-                                 "10 проверенных одного класса (или 6, если ждали час) — пачка.\n"
+                                 "Каждый бот — своё объявление и своя кампания в Bedolaga. CPM с 0.10: нет показов — +0.10 "
+                                 "раз в 5 мин (30+ мин — +0.50), пошли — −0.10, пропали — назад и держим. Класс по цене: "
+                                 "до 2 → 💚 бюджетный, 2–3 → 💛 средний, от 3 → ❤️ богатый. Потратил дневной % или набрал "
+                                 f"{P.DEFAULTS['scout_views']} показов — разведка в hold, остаток на аккаунт. Кликов почти "
+                                 "нет — накрутка, бот в холд на сутки. 10 проверенных одного класса — пачка со своей кампанией.\n"
                                  "Тексты — из тарифов твоего Bedolaga."
                                  + ("\n\n⚠️ Сейчас денег меньше чем на одного бота — запущу, как пополнишь." if n < 1 else ""),
                           kb([("✅ Запустить", f"ap:go!:{pid}:{k}", "success")], [("✖️ Отмена", f"ap:v:{pid}:{k}")]))
@@ -212,14 +198,15 @@ async def go_confirm(c: CallbackQuery):
 async def _launch(s: dict, cl, v: dict, bots: list[dict]) -> None:
     """Запуск автопилота по ответам формы (их же берёт «Удалить всё и пересоздать»)."""
     s["start_values"] = dict(v)
+    s["mode"] = "budget"
+    if v.get("wave"):
+        s["cfg"]["wave_size"] = max(1, int(float(v["wave"])))
+    if v.get("daily") is not None and str(v.get("daily")) != "":
+        s["cfg"]["daily_scout"] = max(0.0, min(100.0, float(v["daily"])))
     s["url"] = (v.get("url") or "").strip()
     s["cfg"]["scout_budget"] = float(v["budget"])
-    s["cfg"]["scout_cpm"] = max(P.MIN_CPM, float(v.get("cpm") or 0.1))
-    if v.get("warmup"):
-        s["cfg"]["warmup_h"] = float(v["warmup"])
-    s["mode"] = v.get("mode") or "full"
-    if v.get("preset") in P.PRESETS:
-        P.apply_preset(s, v["preset"])
+    s["cfg"]["scout_cpm"] = P.MIN_CPM  # всегда с минимума
+    s["cfg_v"] = 3
     if s.get("bd") and not s.get("_texts_done"):
         s["_texts_done"] = True
         try:
@@ -227,7 +214,7 @@ async def _launch(s: dict, cl, v: dict, bots: list[dict]) -> None:
         except Exception as e:  # noqa: BLE001
             P.note(s, f"⚠️ тарифы Bedolaga не прочитал ({e}) — тексты общие")
     try:
-        if s["mode"] == "budget":
+        if True:
             s["queue"] = [b["u"] for b in bots]
             s["total_bots"] = len(s["queue"])
             if v.get("afk") == "1":
@@ -270,6 +257,120 @@ async def rebuild(c: CallbackQuery):
     await _view(c, int(pid), k, note="\n".join(x[1] for x in s["log"][-10:]))
 
 
+@router.callback_query(F.data.startswith("ap:ws:"))
+async def wave_size(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 4:
+        s["cfg"]["wave_size"] = int(parts[4])
+        P.note(s, f"🌊 Волна разведки: {parts[4]} ботов")
+        await P.save(k, s)
+        return await _view(c, int(pid), k, note=f"🌊 Волна: {parts[4]} ботов за раз")
+    cur = int(P.cfg(s, "wave_size"))
+    opts = [5, 10, 15, 20, 30, 50]
+    await show(c, "🌊 <b>Сколько ботов проверять за одну волну?</b>\nКаждому — своё объявление с бюджетом "
+                  f"{P.cfg(s, 'scout_budget'):g} TON. Следующая волна — когда эта закончится.",
+               kb([((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[:3]],
+                  [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[3:]],
+                  [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+@router.callback_query(F.data.startswith("ap:del:"))
+async def del_menu(c: CallbackQuery):
+    _, _, pid, k = c.data.split(":")
+    i = f"{pid}:{k}"
+    await show(c, "🗑 <b>Удалить / пересоздать</b>\n\nВсё удаляется через hold: сначала пауза и деньги на аккаунт, "
+                  "через 10+ минут объявление стирается из Ads (раньше Telegram не даёт). Кампании Bedolaga — тоже.\n\n"
+                  "Пачку отдельно — в «📊 Пачки» → пачка. Бота отдельно — кнопка ниже.",
+               kb([("🔁 Пересоздать разведку", f"ap:dx:{i}:sr")],
+                  [("🗑 Удалить разведку (все волновые)", f"ap:dx:{i}:sd")],
+                  [("🚫 Убрать бота…", f"ap:bl:{i}")],
+                  [("🔁 Удалить всё и пересоздать", f"ap:rb:{i}")],
+                  [("💣 Удалить ВСЁ в Ads + Bedolaga", f"ap:dx:{i}:pa", "danger")],
+                  [("⬅️ Автопилот", f"ap:v:{i}")]))
+
+
+_DX = {"sr": ("🔁 Пересоздать разведку?", "Текущие объявления разведки — в hold и удаление, их боты — снова в очередь, "
+                                           "новая волна запустится сразу (CPM с 0.10)."),
+       "sd": ("🗑 Удалить всю разведку?", "Объявления разведки — в hold и удаление, боты — обратно в очередь, "
+                                          "автопилот — на паузу. Пачки не трогаю."),
+       "pa": ("💣 Удалить ВСЁ?", "<b>Все</b> объявления аккаунта Ads — даже которые бот не знает — в hold (пауза, деньги на "
+                                 "аккаунт), через 10+ минут удалю. Их кампании в Bedolaga — удалю. Автопилот — на паузу.")}
+
+
+@router.callback_query(F.data.startswith("ap:dx:"))
+async def del_do(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k, what = parts[2], parts[3], parts[4]
+    if len(parts) < 6:
+        t, d = _DX[what]
+        return await show(c, f"<b>{t}</b>\n\n{d}", kb([("✅ Да", f"ap:dx:{pid}:{k}:{what}:y", "danger")],
+                                                      [("✖️ Нет", f"ap:del:{pid}:{k}")]))
+    s = await P.load(k)
+    await c.answer("Делаю…")
+    await show(c, "⏳ Ставлю в hold…", None)
+    cl = client(await prof(int(pid)))
+    try:
+        if what == "pa":
+            msg = await P.purge_all(s, cl)
+        else:
+            msg = await P.drop_scouts(s, cl, what == "sr")
+    except Exception as e:  # noqa: BLE001
+        msg = f"❌ {e}"
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
+
+
+@router.callback_query(F.data.startswith("ap:bl:"))
+async def bot_list(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    page = int(parts[4]) if len(parts) > 4 else 0
+    s = await P.load(k)
+    p = await ap.get(k) or {}
+    us = [u for u in dict.fromkeys(P.preset_bots(p) + list(s["bots"])) if not s["bots"].get(u, {}).get("removed")]
+    chunk = us[page * 30:(page + 1) * 30]
+    rows = [[(f"@{u}", f"ap:xb:{pid}:{k}:{u}") for u in chunk[j:j + 2]] for j in range(0, len(chunk), 2)]
+    nav = ([("◀️", f"ap:bl:{pid}:{k}:{page - 1}")] if page else []) + \
+          ([("▶️", f"ap:bl:{pid}:{k}:{page + 1}")] if len(us) > (page + 1) * 30 else [])
+    if nav:
+        rows.append(nav)
+    rows.append([("⬅️ Назад", f"ap:del:{pid}:{k}")])
+    await show(c, f"🚫 <b>Какого бота убрать?</b> ({len(us)})\nЕго разведка — в hold и удаление, из пачки — убираю из "
+                  "таргета, в очередь больше не попадёт.", kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:xb:"))
+async def bot_drop(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k, u = parts[2], parts[3], parts[4]
+    if len(parts) < 6:
+        return await show(c, f"🚫 Убрать <b>@{h(u)}</b> из автопилота совсем?",
+                          kb([("🚫 Убрать", f"ap:xb:{pid}:{k}:{u}:y", "danger")], [("✖️ Нет", f"ap:bl:{pid}:{k}")]))
+    s = await P.load(k)
+    msg = await P.drop_bot(s, client(await prof(int(pid))), u)
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
+
+
+@router.callback_query(F.data.startswith("ap:xp:"))
+async def pack_drop(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k, aid, what = parts[2], parts[3], parts[4], parts[5]
+    if len(parts) < 7:
+        t = ("🔁 Пересоздать пачку? Старое объявление и кампания — в hold и удаление, боты сразу в новую пачку "
+             "(новое объявление и своя кампания Bedolaga)." if what == "r" else
+             "🗑 Удалить пачку? Объявление — в hold и удаление, боты вернутся в пул и войдут в следующую пачку.")
+        return await show(c, t, kb([("✅ Да", f"ap:xp:{pid}:{k}:{aid}:{what}:y", "danger")],
+                                   [("✖️ Нет", f"ap:c:{pid}:{k}:{aid}")]))
+    s = await P.load(k)
+    await c.answer("Делаю…")
+    msg = await P.drop_pack(s, client(await prof(int(pid))), aid, what == "r")
+    await P.save(k, s)
+    await _view(c, int(pid), k, note=msg)
+
+
 @router.callback_query(F.data.startswith("ap:pk:"))
 async def packs(c: CallbackQuery):
     _, _, pid, k = c.data.split(":")
@@ -297,8 +398,10 @@ async def packs(c: CallbackQuery):
             waiting[b["cls"]] = waiting.get(b["cls"], 0) + 1
     head = "📊 <b>Пачки</b> — статистика по кампаниям (разведка сюда не входит)\n\n"
     tail = ("\n\n⏳ Ждут пачку: " + ", ".join(f"{P.CLS[c_]} {n}" for c_, n in waiting.items())) if waiting else ""
-    await show(c, head + ("\n\n".join(lines[:15]) or "Пачек пока нет — бот соберёт, когда наберётся 6–10 проверенных ботов одного класса.") + tail,
-               kb([("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+    btns = [[(f"📦 {a['name']}"[:40], f"ap:c:{pid}:{k}:{aid}")] for aid, a in P.live(s, "pack")][:15]
+    btns.append([("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
+    await show(c, head + ("\n\n".join(lines[:15]) or "Пачек пока нет — бот соберёт, когда наберётся 10 проверенных ботов одного класса.") + tail,
+               kb(*btns))
 
 
 # ---- управление
@@ -583,6 +686,12 @@ async def _ad_card(c: CallbackQuery, pid, k, aid):
     if a.get("state") == "live":
         btns.append([("✍️ Сменить текст", f"ap:ct:{pid}:{k}:{aid}"), ("📅 Дневной лимит", f"ap:dl:{pid}:{k}:{aid}")])
         btns.append([("📢 В кабинете Ads", f"ads:a:{pid}:{aid}")])
+    if a.get("state") in ("live", "parked"):
+        if a["kind"] == "pack":
+            btns.append([("🔁 Пересоздать пачку", f"ap:xp:{pid}:{k}:{aid}:r"),
+                         ("🗑 Удалить пачку", f"ap:xp:{pid}:{k}:{aid}:d", "danger")])
+        else:
+            btns.append([("🚫 Убрать бота совсем", f"ap:xb:{pid}:{k}:{a['bots'][0]}", "danger")])
     btns.append([("⬅️ Объявления", f"ap:ads:{pid}:{k}")])
     await show(c, "", kb(*btns), card=Card(f"📢 #{aid} {a['name']}", rows))
 
@@ -746,7 +855,7 @@ async def fx(c: CallbackQuery):
         await tonrate.set_key(None)
     r = await tonrate.get(force=True)
     has = bool(await tonrate.key())
-    s = await P.load(k)
+    s = await P.load(k) if k != "-" else None
     if s:
         s["rate"] = {x: r.get(x) for x in ("usd", "rub", "src", "t", "err")}
         await P.save(k, s)
@@ -763,7 +872,7 @@ async def fx(c: CallbackQuery):
               "и сравнение с доходом кампании в Bedolaga.")
     rows = [[("🔑 Ключ Wallet P2P", f"ap:fk:{pid}:{k}")] + ([("🗑 Убрать ключ", f"ap:fx:{pid}:{k}:del")] if has else []),
             [("➕ Наценка, ₽", f"ap:fm:{pid}:{k}"), ("🔄 Обновить", f"ap:fx:{pid}:{k}")],
-            [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
+            [("⬅️ К профилю", f"ads:p:{pid}") if k == "-" else ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
     await show(c, txt, kb(*rows))
 
 

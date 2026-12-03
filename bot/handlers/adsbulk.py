@@ -117,7 +117,7 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         cur = await _cur(pid)
         rate = (st.get("rate") or {}).get("rub")
         sm = P.summary(st)
-        lines.append(f"🤖 {P.MODES.get(st.get('mode', 'full'))} · {'▶️ работает' if st.get('on') else '⏸ пауза'} · "
+        lines.append(f"🤖 🌊 волнами · {'▶️ работает' if st.get('on') else '⏸ пауза'} · "
                      f"разведка {sm['scouts']} · пачек {sm['packs']}")
         packs = [(aid, a) for aid, a in st["ads"].items() if a["kind"] == "pack" and a.get("state") in ("live", "retiring")]
         if packs:
@@ -135,13 +135,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     else:
         lines.append("\nАвтопилот ещё не запускали.")
     rows = [[("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")]]
-    if st:
-        rows.append([("🔀 Переключить на " + ("🚀 полный" if st.get("mode") == "budget" else "💰 бюджетный"),
-                      f"ap:md:{pid}:{k}:p")])
     rows.append([("⋯ Ещё", f"ads:pm:{pid}:{k}")])  # ботов автопилот проверяет сам при создании
     rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
     await show(event, (f"{note}\n\n" if note else "") + "\n".join(lines) +
-               "\n\nОтдельные объявления — «🤖 Автопилот → 📦 Объявления».", kb(*rows))
+               "\n\nРазведка по ботам — «🤖 Автопилот → 🔬 Разведка».", kb(*rows))
 
 
 @router.callback_query(F.data.startswith("ads:pm:"))

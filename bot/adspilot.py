@@ -480,9 +480,10 @@ async def dedupe(s: dict, cl) -> str:
             continue
         total += len(ids) - 1
 
-        def score(x):
+        def score(x):  # оставляем «своё»: созданное ботом и привязанное к кампании Bedolaga, потом — по показам
             a = s["ads"][x]
-            return (a["s"].get("views", 0), a["s"].get("spent", 0), a.get("state") == "live", -a.get("created", 0))
+            return (not a.get("adopted"), bool(a.get("camp_id")), a["s"].get("views", 0), a["s"].get("spent", 0),
+                    a.get("state") == "live", -a.get("created", 0))
         ids.sort(key=score, reverse=True)
         keep = ids[0]
         for x in ids[1:]:
@@ -576,10 +577,7 @@ async def purge_all(s: dict, cl) -> str:
         if aid in purge:
             continue
         try:
-            rest = float(ad.get("remaining_budget") or (await cl.ad(int(aid))).get("remaining_budget") or 0)
-            if rest > 0:
-                await cl.ad_budget(int(aid), rest, False)
-            await cl.edit_ad(int(aid), is_paused=True)
+            await hold(cl, aid)
             held += 1
         except Exception as e:  # noqa: BLE001
             if "NOT_FOUND" not in str(e):
@@ -613,6 +611,7 @@ async def purge_tick(s: dict, cl) -> None:
         if time.time() - x["t"] < 11 * 60:
             continue
         try:
+            await refund(cl, aid)
             await cl.delete_ad(int(aid))
         except Exception as e:  # noqa: BLE001
             if "NOT_FOUND" not in str(e) and time.time() - x["t"] < 6 * 3600:
@@ -704,12 +703,8 @@ async def park(s: dict, cl, aid: str, why: str) -> bool:
     if not a or a.get("state") not in ("live", "parked"):
         return False
     try:
-        info = await cl.ad(int(aid))
-        rest = float(info.get("remaining_budget") or 0)
-        if rest > 0:
-            await cl.ad_budget(int(aid), rest, False)
-        if not info.get("is_paused"):
-            await cl.edit_ad(int(aid), is_paused=True)
+        if not await hold(cl, aid):
+            a["refund"] = True
     except Exception as e:  # noqa: BLE001
         note(s, f"⚠️ {a['name']}: в АФК не ушло — {e}")
         return False
@@ -967,22 +962,49 @@ async def tariff_texts(s: dict) -> str:
     return f"✅ Из тарифов собрано текстов: {len(texts)} (новых {added}); общие и устаревшие выключены"
 
 
+async def hold(cl, aid: str) -> bool:
+    """Hold: сначала пауза (активному Telegram не даёт забрать бюджет — AD_IS_ACTIVE), потом остаток — на аккаунт.
+    True — деньги вернулись; False — на паузе, но бюджет пока не отдал (заберу позже, перед удалением)."""
+    info = await cl.ad(int(aid))
+    if not info.get("is_paused"):
+        await cl.edit_ad(int(aid), is_paused=True)
+    rest = float(info.get("remaining_budget") or 0)
+    if rest <= 0:
+        return True
+    for i in range(3):
+        try:
+            await cl.ad_budget(int(aid), rest, False)
+            return True
+        except Exception as e:  # noqa: BLE001
+            if "ACTIVE" not in str(e).upper():
+                raise
+            await asyncio.sleep(2 + 3 * i)
+    return False
+
+
+async def refund(cl, aid: str) -> None:
+    """Забрать остаток с уже выключенного объявления (если сразу не получилось)."""
+    try:
+        rest = float((await cl.ad(int(aid))).get("remaining_budget") or 0)
+        if rest > 0:
+            await cl.ad_budget(int(aid), rest, False)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def retire(s: dict, cl, aid: str, why: str) -> None:
     """Выключить: остаток бюджета — обратно на аккаунт, пауза; удалить через 10+ минут."""
     a = s["ads"].get(aid)
     if not a or a.get("state") not in ("live", "parked"):
         return
     try:
-        info = await cl.ad(int(aid))
-        rest = float(info.get("remaining_budget") or 0)
-        if rest > 0:
-            await cl.ad_budget(int(aid), rest, False)
-        if not info.get("is_paused"):
-            await cl.edit_ad(int(aid), is_paused=True)
+        refunded = await hold(cl, aid)
     except Exception as e:  # noqa: BLE001
         note(s, f"⚠️ {a['name']}: не выключилось — {e}")
         return
     a["state"], a["retired"], a["why"] = "retiring", time.time(), why
+    if not refunded:
+        a["refund"] = True  # Telegram ещё считает активным — деньги заберу перед удалением
     note(s, f"⏹ {a['name']}: {why}")
 
 
@@ -1512,6 +1534,8 @@ async def cleanup(s: dict, cl) -> None:
     for aid, a in list(s["ads"].items()):
         if a.get("state") == "retiring" and time.time() - a.get("retired", 0) > 11 * 60 and cfg(s, "autodelete"):
             try:
+                if a.pop("refund", None):
+                    await refund(cl, aid)
                 await cl.delete_ad(int(aid))
                 await ad_gone(s, aid, a.get("why") or "удалено автопилотом")
             except Exception as e:  # noqa: BLE001

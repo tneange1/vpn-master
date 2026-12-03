@@ -104,8 +104,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
          (f"🌊 Волна: {P.cfg(s, 'wave_size'):g} ботов", f"ap:ws:{i}")],
         [("📊 Пачки", f"ap:pk:{i}"), ("🔬 Разведка", f"ap:ads:{i}")],
         [("✍️ Тексты", f"ap:tx:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
-        [("📅 В день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
+        [("📅 Разведка в день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
          ("💱 Курс TON", f"ap:fx:{i}")],
+        [(f"📦 Пачка: {P.cfg(s, 'pack_budget'):g} TON · "
+          + (f"{P.cfg(s, 'daily_pack'):g}%/день" if P.cfg(s, "daily_pack") else "без лимита"), f"ap:pbg:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
         [("🗑 Удалить / пересоздать", f"ap:del:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
@@ -260,6 +262,71 @@ async def rebuild(c: CallbackQuery):
         s["on"] = False
     await P.save(k, s)
     await _view(c, int(pid), k, note="\n".join(x[1] for x in s["log"][-10:]))
+
+
+@router.callback_query(F.data.startswith("ap:pbg:"))
+async def pack_budget(c: CallbackQuery, state: FSMContext):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 5:
+        what, v = parts[4], parts[5]
+        if what == "b" and v == "own":
+            return await start_form(c, state, "ap_pbown", ctx={"pid": int(pid), "k": k})
+        if what == "b":
+            s["cfg"]["pack_budget"] = float(v)
+        else:
+            s["cfg"]["daily_pack"] = float(v)
+        await P.save(k, s)
+    b, d = P.cfg(s, "pack_budget"), P.cfg(s, "daily_pack")
+    await show(c, "📦 <b>Бюджет новой пачки</b> (10 проверенных ботов одного класса)\n\n"
+                  f"Сейчас: <b>{b:g} TON</b>, в день — <b>{(f'{d:g}%' if d else 'без лимита')}</b>"
+                  + (f" (≈ {b * d / 100:g} TON)" if d else "") + "\n\n"
+                  "«1 — сам пополню»: пачка создаётся с минимумом, докидываешь сам — в кабинете Ads или кнопкой "
+                  "«💰 Пополнить» в карточке пачки. Бот увидит пополнение и пересчитает дневной лимит.\n"
+                  "Дневной лимит отдельной пачки — в её карточке «📅 Дневной лимит».",
+               kb([((("✅ " if b == x else "") + ("1 — сам пополню" if x == 1 else f"{x:g} TON")), f"ap:pbg:{pid}:{k}:b:{x}")
+                   for x in (1, 3, 5)],
+                  [((("✅ " if b == x else "") + f"{x:g} TON"), f"ap:pbg:{pid}:{k}:b:{x}") for x in (10, 20)]
+                  + [("✏️ Своё", f"ap:pbg:{pid}:{k}:b:own")],
+                  [((("✅ " if d == x else "") + (f"{x}%/день" if x else "без лимита")), f"ap:pbg:{pid}:{k}:d:{x}")
+                   for x in (0, 20, 30)],
+                  [((("✅ " if d == x else "") + f"{x}%/день"), f"ap:pbg:{pid}:{k}:d:{x}") for x in (40, 50, 70)],
+                  [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+@form("ap_pbown", "📦 Бюджет пачки", [Field("v", "Сколько TON выделять на новую пачку (минимум 1):", "num")])
+async def pack_budget_own(event, values, ctx):
+    s = await P.load(ctx["k"])
+    s["cfg"]["pack_budget"] = max(P.MIN_BUDGET, float(values["v"]))
+    await P.save(ctx["k"], s)
+    await say(event, f"✅ Новые пачки — по {s['cfg']['pack_budget']:g} TON.",
+              kb([("⬅️ Автопилот", f"ap:v:{ctx['pid']}:{ctx['k']}")]))
+
+
+@router.callback_query(F.data.startswith("ap:tu:"))
+async def pack_topup(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k, aid = c.data.split(":")
+    await start_form(c, state, "ap_topup", ctx={"pid": int(pid), "k": k, "aid": aid})
+
+
+@form("ap_topup", "💰 Пополнить пачку", [Field("v", "Сколько TON добавить в эту пачку?", "num")])
+async def pack_topup_done(event, values, ctx):
+    s = await P.load(ctx["k"])
+    back = kb([("⬅️ К пачке", f"ap:c:{ctx['pid']}:{ctx['k']}:{ctx['aid']}")])
+    v = float(values["v"])
+    cl = client(await prof(ctx["pid"]))
+    try:
+        await cl.ad_budget(int(ctx["aid"]), v, True)
+    except Exception as e:  # noqa: BLE001
+        return await say(event, f"❌ Ads: <code>{h(e)}</code>", back)
+    a = s["ads"][ctx["aid"]]
+    a["budget"] = round((a.get("budget") or 0) + v, 2)
+    a["remaining"] = (a.get("remaining") or 0) + v
+    lim = await P.apply_daily(s, cl, ctx["aid"]) if 0 < P.daily_pct(s, a) < 100 else None
+    P.note(s, f"💰 {a['name']}: +{v:g} TON" + (f", дневной лимит {lim:g}" if lim else ""))
+    await P.save(ctx["k"], s)
+    await say(event, f"✅ Пополнил на {v:g} TON." + (f" Дневной лимит пересчитан: {lim:g} TON." if lim else ""), back)
 
 
 @router.callback_query(F.data.startswith("ap:ws:"))
@@ -696,6 +763,8 @@ async def _ad_card(c: CallbackQuery, pid, k, aid):
     if a.get("state") == "live":
         btns.append([("✍️ Сменить текст", f"ap:ct:{pid}:{k}:{aid}"), ("📅 Дневной лимит", f"ap:dl:{pid}:{k}:{aid}")])
         btns.append([("📢 В кабинете Ads", f"ads:a:{pid}:{aid}")])
+    if a.get("state") == "live" and a["kind"] == "pack":
+        btns.append([("💰 Пополнить пачку", f"ap:tu:{pid}:{k}:{aid}")])
     if a.get("state") in ("live", "parked"):
         if a["kind"] == "pack":
             btns.append([("🔁 Пересоздать пачку", f"ap:xp:{pid}:{k}:{aid}:r"),
@@ -754,12 +823,12 @@ async def daily_pick(c: CallbackQuery):
     s = await P.load(k)
     if len(parts) > 4:
         v = float(parts[4])
-        s["cfg"]["daily_scout"] = s["cfg"]["daily_pack"] = v
+        s["cfg"]["daily_scout"] = v
         await c.answer("Ставлю лимиты…")
         cl = client(await prof(int(pid)))
         n = 0
         for aid, a in list(s["ads"].items()):
-            if a.get("state") == "live" and a.get("daily_pct") is None:
+            if a.get("state") == "live" and a.get("daily_pct") is None and a["kind"] == "scout":
                 n += (await P.apply_daily(s, cl, aid)) is not None or not v
         msg = (f"📅 Тратить в день {v:g}% бюджета объявления — поставил на {n} объявлений" if v
                else "📅 Без дневного лимита — снял у всех")
@@ -768,7 +837,7 @@ async def daily_pick(c: CallbackQuery):
         return await _view(c, int(pid), k, note=msg)
     cur = P.cfg(s, "daily_scout")
     opts = [0, 20, 30, 40, 50, 70]
-    await show(c, "📅 <b>Сколько тратить в день</b>\nПроцент от бюджета каждого объявления — и разведки, и пачек.\n"
+    await show(c, "📅 <b>Сколько тратить в день</b>\nПроцент от бюджета каждого объявления разведки (у пачек — свой, в «📦 Пачка»).\n"
                   "Пример: в объявлении 10 TON, 40% → не больше 4 TON в день. После пополнения лимит пересчитается.\n"
                   "Своё значение для одного объявления — в его карточке «📅 Дневной лимит».",
                kb([((("✅ " if cur == x else "") + (f"{x}%" if x else "без лимита")), f"ap:dp:{pid}:{k}:{x}") for x in opts[:3]],

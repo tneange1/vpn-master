@@ -181,3 +181,38 @@ EXAMPLE_JSON = {
     ],
     "reserve": ["@spare_bot"],
 }
+
+
+def add_bots(p: dict, names: list[str]) -> list[str]:
+    """Добавить ботов в пресет (в неполные группы, потом новые по 10). Возвращает реально добавленных."""
+    have = {b["u"].lower() for g in p.get("groups") or [] for b in g["bots"]}
+    new = []
+    for x in names:
+        u = norm(x)
+        if u and u.lower() not in have:
+            have.add(u.lower())
+            new.append(u)
+    p["banned"] = [x for x in p.get("banned") or [] if x.lower() not in {u.lower() for u in new}]
+    tier = next(iter(p.get("tiers") or {"—": None}))
+    for u in new:
+        g = next((g for g in p.setdefault("groups", []) if len(g["bots"]) < CHUNK), None)
+        if not g:
+            g = {"name": f"Группа {len(p['groups']) + 1}", "tier": tier, "bots": []}
+            p["groups"].append(g)
+            p.setdefault("tiers", {}).setdefault(tier, None)
+        g["bots"].append({"u": u, "mau": None})
+    return new
+
+
+def remove_bot(p: dict, u: str) -> bool:
+    """Убрать бота из пресета (и из резерва); он попадает в чёрный список пресета."""
+    lu, hit = u.lower(), False
+    for g in p.get("groups") or []:
+        n = len(g["bots"])
+        g["bots"] = [b for b in g["bots"] if b["u"].lower() != lu]
+        hit |= len(g["bots"]) != n
+    p["groups"] = [g for g in p.get("groups") or [] if g["bots"]]
+    p["reserve"] = [r for r in p.get("reserve") or [] if r["u"].lower() != lu]
+    if lu not in {x.lower() for x in p.get("banned") or []}:
+        p.setdefault("banned", []).append(u)
+    return hit

@@ -135,7 +135,8 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     else:
         lines.append("\nАвтопилот ещё не запускали.")
     rows = [[("🤖 Автопилот", f"ap:v:{pid}:{k}", "primary")]]
-    rows.append([("⋯ Ещё", f"ads:pm:{pid}:{k}")])  # ботов автопилот проверяет сам при создании
+    rows.append([(f"✏️ Боты пресета ({sum(len(g['bots']) for g in p['groups'])})", f"ads:pb:{pid}:{k}:0"),
+                 ("⋯ Ещё", f"ads:pm:{pid}:{k}")])  # ботов автопилот проверяет сам при создании
     rows.append([("⬅️ Пресеты", f"ads:pr:{pid}")])
     await show(event, (f"{note}\n\n" if note else "") + "\n".join(lines) +
                "\n\nРазведка по ботам — «🤖 Автопилот → 🔬 Разведка».", kb(*rows))
@@ -528,3 +529,123 @@ async def results(c: CallbackQuery):
     await show(c, head + berr + "\n\n" + ("\n".join(lines) or "Кампаний ещё нет.") +
                "\n\n<i>👤 — пришли в бота по метке кампании (Bedolaga). Дорогая регистрация — снижай CPM или выключай "
                "эту десятку; дешёвая — поднимай CPM, чтобы забрать больше показов.</i>", kb(*rows))
+
+
+# ---------- правка списка ботов пресета ----------
+_ARABIC = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+
+
+async def _bots_screen(event, pid: str, k: str, page: int, note: str | None = None):
+    p = await ap.get(k)
+    us = [b["u"] for g in p["groups"] for b in g["bots"]]
+    per = 30
+    page = max(0, min(page, (len(us) - 1) // per if us else 0))
+    chunk = us[page * per:(page + 1) * per]
+    rows = [[(f"❌ @{u}"[:32], f"ads:pbx:{pid}:{k}:{page}:{u}") for u in chunk[j:j + 2]] for j in range(0, len(chunk), 2)]
+    nav = ([("◀️", f"ads:pb:{pid}:{k}:{page - 1}")] if page else []) + \
+          ([("▶️", f"ads:pb:{pid}:{k}:{page + 1}")] if len(us) > (page + 1) * per else [])
+    if nav:
+        rows.append(nav)
+    rows.append([("➕ Добавить ботов", f"ads:pba:{pid}:{k}"), ("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
+    rows.append([("⬅️ К пресету", f"ads:pv:{pid}:{k}")])
+    txt = (f"{note}\n\n" if note else "") + f"✏️ <b>Боты пресета «{h(p['name'])}»</b> — {len(us)}\n" \
+          "Нажми на бота — уберу его из пресета. Если по нему идёт реклама автопилота — она встанет в hold и удалится."
+    await show(event, txt, kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ads:pb:"))
+async def preset_bots(c: CallbackQuery):
+    _, _, pid, k, page = c.data.split(":")
+    await _bots_screen(c, pid, k, int(page))
+
+
+async def _drop_everywhere(pid: str, k: str, names: list[str]) -> str:
+    from .. import adspilot as P
+    p = await ap.get(k)
+    n = sum(ap.remove_bot(p, u) for u in names)
+    await ap.save(k, p)
+    s = await P.load(k)
+    extra = ""
+    if s:
+        cl = client(await prof(int(pid)))
+        for u in names:
+            try:
+                await P.drop_bot(s, cl, u)
+            except Exception as e:  # noqa: BLE001
+                extra += f"\n⚠️ @{u}: {h(e)}"
+        await P.save(k, s)
+    return f"🗑 Убрал из пресета: {n} — " + ", ".join("@" + u for u in names[:20]) + extra
+
+
+@router.callback_query(F.data.startswith("ads:pbx:"))
+async def preset_bot_del(c: CallbackQuery):
+    _, _, pid, k, page, u = c.data.split(":", 5)
+    await c.answer("Убираю…")
+    msg = await _drop_everywhere(pid, k, [u])
+    await _bots_screen(c, pid, k, int(page), note=msg)
+
+
+@router.callback_query(F.data.startswith("ads:pba:"))
+async def preset_bot_add(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ads_pbadd", ctx={"pid": pid, "k": k})
+
+
+@form("ads_pbadd", "➕ Боты в пресет", [Field("names", "Пришли ботов через пробел, запятую или с новой строки "
+                                                   "(<code>@bot1 @bot2</code> или ссылки t.me/…):")])
+async def preset_bot_add_done(event, values, ctx):
+    p = await ap.get(ctx["k"])
+    names = [x for x in re.split(r"[,\s]+", values["names"]) if x]
+    cl = client(await prof(int(ctx["pid"])))
+    ok, bad = [], []
+    for x in names:
+        u = ap.norm(x)
+        if not u:
+            continue
+        try:
+            await cl.bot("@" + u)
+            ok.append(u)
+        except AdsError as e:
+            bad.append(f"@{u} ({e})")
+        await asyncio.sleep(0.1)
+    new = ap.add_bots(p, ok)
+    await ap.save(ctx["k"], p)
+    msg = f"➕ Добавил: {len(new)}" + (" — " + ", ".join("@" + u for u in new[:20]) if new else "")
+    if len(ok) > len(new):
+        msg += f"\nУже были в пресете: {len(ok) - len(new)}"
+    if bad:
+        msg += "\n❌ Telegram Ads не знает: " + ", ".join(bad[:10])
+    if new:
+        msg += "\nАвтопилот возьмёт их в следующие волны."
+    await _bots_screen(event, ctx["pid"], ctx["k"], 10**6, note=h(msg))
+
+
+@router.callback_query(F.data.startswith("ads:pbr:"))
+async def preset_arabic(c: CallbackQuery):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    if len(parts) > 4:  # подтверждено: убрать найденных
+        found = json.loads(await db.setting(f"ads_arabic:{k}") or "[]")
+        await c.answer("Убираю…")
+        msg = await _drop_everywhere(pid, k, found)
+        return await _bots_screen(c, pid, k, 0, note=msg)
+    p = await ap.get(k)
+    us = [b["u"] for g in p["groups"] for b in g["bots"]]
+    await c.answer()
+    await show(c, f"🔤 Проверяю названия {len(us)} ботов…", None)
+    cl = client(await prof(int(pid)))
+    found = []
+    for u in us:
+        try:
+            info = await cl.bot("@" + u)
+        except Exception:  # noqa: BLE001
+            continue
+        if _ARABIC.search(json.dumps(info, ensure_ascii=False)):
+            found.append(u)
+        await asyncio.sleep(0.1)
+    if not found:
+        return await _bots_screen(c, pid, k, 0, note="🔤 Ботов с арабским в названии не нашёл.")
+    await db.set_setting(f"ads_arabic:{k}", json.dumps(found))
+    await show(c, f"🔤 <b>С арабским в названии/описании: {len(found)}</b>\n" + ", ".join("@" + h(u) for u in found)
+               + "\n\nУбрать их из пресета? Их реклама автопилота встанет в hold и удалится.",
+               kb([("🗑 Убрать всех", f"ads:pbr:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ads:pb:{pid}:{k}:0")]))

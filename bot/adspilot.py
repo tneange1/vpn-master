@@ -1008,7 +1008,14 @@ async def collect(s: dict, cl) -> None:
                 t["revenue"] = t.get("revenue", 0) + max(0.0, new["revenue"] - old.get("revenue", 0))
         a["s"] = new
         a["status"] = info.get("status")
+        prev = a.get("remaining")
         a["remaining"] = float(info.get("remaining_budget") or 0)
+        if a["kind"] == "pack" and prev is not None and a["remaining"] > prev + 0.05:
+            # пополнили вручную в кабинете (или кнопкой) — бюджет пачки вырос, дневной % пересчитать от нового остатка
+            add = round(a["remaining"] - prev + max(0.0, new["spent"] - old.get("spent", 0)), 2)
+            a["budget"] = round((a.get("budget") or 0) + add, 2)
+            lim = await apply_daily(s, cl, aid) if daily_pct(s, a) and daily_pct(s, a) < 100 and a.get("daily_pct") != -1 else None
+            note(s, f"💰 {a['name']}: бюджет пополнен на ~{add:g} TON" + (f", дневной лимит теперь {lim:g}" if lim else ""))
         hist = s.setdefault("hist", {}).setdefault(aid, [])
         hist.append([now, round(new["spent"], 4), new["views"], new["clicks"], new["regs"]])
         s["hist"][aid] = hist[-150:]

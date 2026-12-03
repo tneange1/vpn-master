@@ -1507,6 +1507,14 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
                 s.setdefault("queue", []).append(u)
             note(s, f"🧊 @{u}: холд закончился — снова в разведку")
     s["mode"] = "budget"
+    if not s.get("queue") and not s.get("wave_ads"):  # очередь пуста — добрать непроверенных ботов пресета
+        p = await ap.get(s["k"]) or {}
+        busy = {u for a_ in s["ads"].values() if a_.get("state") in ("live", "parked") for u in a_["bots"]}
+        fresh = [u for u in preset_bots(p) if u not in busy and not s["bots"].get(u, {}).get("cls")
+                 and s["bots"].get(u, {}).get("bad", 0) < 2 and not s["bots"].get(u, {}).get("removed")]
+        if fresh:
+            s["queue"] = list(dict.fromkeys(fresh))
+            note(s, f"🌊 В очереди было пусто — добавил {len(s['queue'])} непроверенных ботов пресета")
     await collect(s, cl)
     if s.get("mode") == "budget":
         await budget_step(s, cl)

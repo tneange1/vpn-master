@@ -32,6 +32,11 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     p, s = await ap.get(k), await P.load(k)
     if not p:
         return await say(event, "Пресета нет.", kb([("⬅️ Пресеты", f"ads:pr:{pid}")]))
+    if s and s.get("pid") != int(pid):  # открыт из другого (нового) профиля Ads — работаем через него
+        s["pid"] = int(pid)
+        if not s.get("on") and "Профиль Ads удалён" in (s.get("log") or [[0, ""]])[-1][1]:
+            s["on"] = True
+        await P.save(k, s)
     if s and not s["ads"] and s.get("mode") != "budget":  # ничего не создалось — можно начать заново
         last = "\n".join(h(x[1]) for x in s.get("log", [])[-6:])
         await db.set_setting(P.key(k), None)
@@ -460,6 +465,11 @@ async def dedupe(c: CallbackQuery):
 async def ads_list(c: CallbackQuery):
     _, _, pid, k = c.data.split(":")
     s = await P.load(k)
+    try:  # сверка с кабинетом: удалённые в Ads — убрать из списка, незнакомые — подхватить
+        await P.sync(s, client(await prof(int(pid))))
+        await P.save(k, s)
+    except Exception:  # noqa: BLE001
+        pass
     cur = await _cur(int(pid))
     lines, btns = [], []
     for aid, a in sorted(P.live(s), key=lambda x: (x[1]["kind"] != "pack", x[1]["name"])):
@@ -831,8 +841,6 @@ async def daily_done(event, values, ctx):
             txt = f"{a['daily_pct']:g}% бюджета" + (f" (сейчас {v:g} TON)" if v else "")
         else:
             v = float(raw)
-            if 0 < v < P.MIN_BUDGET:
-                return await say(event, "❌ Меньше 1 TON в день Telegram не даёт.", back)
             await cl.edit_ad(int(ctx["aid"]), daily_budget_limit=v or None)
             a["daily"], a["daily_pct"] = v or None, (None if v else 100)
             txt = f"{v:g} TON" if v else "без лимита"

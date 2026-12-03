@@ -127,11 +127,15 @@ async def load(k: str) -> dict | None:
         s.setdefault("cfg", {}).update({"keep_topup": 0, "b_cheap": max(0.5, float(s["cfg"].get("b_cheap", 0.5))),
                                         "pack_min": 6})
         s["cfg_v"] = 2
+    if s and s.get("cfg_v", 0) < 4:
+        s["cfg"]["scout_cpm"] = MIN_CPM  # разведка всегда с 0.10
     if s and s.get("cfg_v", 0) < 3:  # один режим (волнами), подбор цены 0.10/0.50, пачки строго по 10
         s["cfg"].update({k_: DEFAULTS[k_] for k_ in ("interval_min", "every_min", "check_min", "cpm_step", "outbid_step",
                                                       "big_step", "big_after_min", "stall_min", "b_cheap", "b_mid",
                                                       "pack_min", "pack_size", "wave_size", "hold")})
-        s["mode"], s["cfg_v"] = "budget", 3
+        s["mode"] = "budget"
+    if s:
+        s["cfg_v"] = max(4, s.get("cfg_v", 0))
     return s
 
 
@@ -140,7 +144,7 @@ async def save(k: str, s: dict) -> None:
 
 
 def new_state(pid: int, k: str, bd_id: int | None) -> dict:
-    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 3, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
+    return {"pid": pid, "k": k, "on": True, "started": time.time(), "cfg_v": 4, "mode": "budget", "bd": bd_id, "cfg": dict(DEFAULTS),
             "ads": {}, "bots": {}, "texts": [{"id": i, "text": t, "spent": 0.0, "views": 0, "clicks": 0, "regs": 0,
                                                "on": True} for i, t in enumerate(TEXTS)],
             "log": [], "hist": {}, "last_tick": 0, "last_rotate": time.time(), "pool": []}
@@ -236,7 +240,7 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
     if budget and budget < MIN_BUDGET:
         budget = MIN_BUDGET
     pct = cfg(s, "daily_scout" if kind == "scout" else "daily_pack")
-    daily = max(MIN_BUDGET, round(budget * pct / 100, 2)) if budget and 0 < pct < 100 else None
+    daily = round(budget * pct / 100, 2) if budget and 0 < pct < 100 else None  # 1 TON и 20% → 0.20
     ad, err = None, None
     for _ in range(5):
         try:
@@ -247,7 +251,7 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
             break
         except Exception as e:  # noqa: BLE001
             err = e
-            if daily and "DAILY" in str(e).upper():  # слишком маленький лимит: пробуем 1, потом без лимита
+            if daily and "DAILY" in str(e).upper():  # Telegram не принял лимит: пробуем 1, потом без лимита
                 old, daily = daily, (MIN_BUDGET if daily < MIN_BUDGET else None)
                 note(s, f"📅 {name}: Telegram не принял дневной лимит {old:g} ({e}) — ставлю "
                         + (f"{daily:g}" if daily else "без лимита"))
@@ -304,7 +308,12 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool, budget: float
     p = await ap.get(s["k"]) or {}
     spare = [r["u"] for r in p.get("reserve") or [] if r["u"] not in s["bots"]]
     bots = list(bots)
+    busy = {a["bots"][0] for a in s["ads"].values()
+            if a["kind"] == "scout" and a.get("state") in ("live", "parked") and a["bots"]}
     for x in bots:
+        if x["u"] in busy:  # у бота уже идёт разведка — второе объявление не создаём (без дублей)
+            continue
+        busy.add(x["u"])
         if bud and len(live(s, "scout")) >= cfg(s, "max_scout"):
             note(s, "⚠️ достигнут лимит объявлений разведки")
             break
@@ -327,7 +336,7 @@ async def start_scout(s: dict, cl, bots: list[dict], paused: bool, budget: float
                 s["bots"].setdefault(rep, {})
                 bots.append({"u": rep})
             continue
-        aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], cfg(s, "scout_cpm"),
+        aid = await _create(s, cl, f"🔬 @{x['u']}", [x["u"]], MIN_CPM,
                             bud, "scout", _next_text(s), uname, paused)
         if s.get("_fails", 0) >= 3:
             note(s, "⛔️ 3 ошибки подряд — остановил создание, чтобы не плодить мусор. Причина — в строках выше.")
@@ -733,11 +742,11 @@ async def unpark(s: dict, cl, aid: str, budget: float) -> bool:
     if not a or a.get("state") != "parked":
         return False
     try:
-        await cl.edit_ad(int(aid), cpm=max(MIN_CPM, cfg(s, "scout_cpm")))
+        await cl.edit_ad(int(aid), cpm=MIN_CPM)
         if budget:
             await cl.ad_budget(int(aid), budget, True)
         pct = daily_pct(s, a)
-        extra = {"daily_budget_limit": max(MIN_BUDGET, round(budget * pct / 100, 2))} if budget and 0 < pct < 100 else {}
+        extra = {"daily_budget_limit": round(budget * pct / 100, 2)} if budget and 0 < pct < 100 else {}
         try:
             await cl.edit_ad(int(aid), is_paused=False, **extra)
         except Exception:  # noqa: BLE001
@@ -745,7 +754,7 @@ async def unpark(s: dict, cl, aid: str, budget: float) -> bool:
     except Exception as e:  # noqa: BLE001
         note(s, f"⚠️ {a['name']}: из АФК не вышло — {e}")
         return False
-    a.update({"state": "live", "cpm": max(MIN_CPM, cfg(s, "scout_cpm")), "created": time.time(), "budget": budget})
+    a.update({"state": "live", "cpm": MIN_CPM, "created": time.time(), "budget": budget})
     for f in ("found", "good", "locked", "ladder_off", "ladder_i", "dry_since", "active_since", "v_mark", "t_mark", "why"):
         a.pop(f, None)
     for u in a["bots"]:
@@ -1069,7 +1078,7 @@ async def apply_daily(s: dict, cl, aid: str) -> float | None:
     pct = daily_pct(s, a)
     try:
         rest = float((await cl.ad(int(aid))).get("remaining_budget") or 0)
-        lim = max(MIN_BUDGET, round(rest * pct / 100, 2)) if pct and rest else None
+        lim = round(rest * pct / 100, 2) if pct and rest else None
         if pct >= 100:
             lim = None
         await cl.edit_ad(int(aid), daily_budget_limit=lim)
@@ -1508,9 +1517,27 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
     return [x[1] for x in s["log"][n0:]]
 
 
+async def _prof_of(s: dict, k: str):
+    """Профиль Ads автопилота. Профиль удалили/пересоздали (новый токен) — переезжаем на единственный оставшийся."""
+    p = await db.get(db.AdsProfile, int(s["pid"]))
+    if p:
+        return p
+    rest = await db.all_(db.AdsProfile)
+    if len(rest) == 1:
+        note(s, f"🔄 Профиль Ads #{s['pid']} удалён — работаю через «{rest[0].name}»")
+        s["pid"] = rest[0].id
+        await save(k, s)
+        return rest[0]
+    if s.get("on"):
+        s["on"] = False
+        note(s, "⏸ Профиль Ads удалён — автопилот на паузе. Открой его из нужного профиля и включи.")
+        await save(k, s)
+    raise AdsError("Профиль не найден")
+
+
 async def loop(bot: Bot) -> None:
     from . import dest
-    from .handlers.ads import client, prof
+    from .handlers.ads import client
     await asyncio.sleep(90)
     while True:
         try:
@@ -1521,7 +1548,7 @@ async def loop(bot: Bot) -> None:
                         and time.time() - s.get("_last_clean", 0) > 120:
                     s["_last_clean"] = time.time()  # выключенный автопилот всё равно доудаляет выключенные объявления
                     try:
-                        cl_ = client(await prof(s["pid"]))
+                        cl_ = client(await _prof_of(s, k))
                         await purge_tick(s, cl_)
                         await cleanup(s, cl_)
                     except Exception:  # noqa: BLE001
@@ -1535,7 +1562,7 @@ async def loop(bot: Bot) -> None:
                 if not full and not climbing:
                     continue
                 try:
-                    cl = client(await prof(s["pid"]))
+                    cl = client(await _prof_of(s, k))
                     n0 = len(s.get("log", []))
                     await ladder(s, cl)
                     lines = [x[1] for x in s["log"][n0:]]

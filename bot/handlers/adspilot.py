@@ -337,8 +337,15 @@ async def wave_size(c: CallbackQuery):
     if len(parts) > 4:
         s["cfg"]["wave_size"] = int(parts[4])
         P.note(s, f"🌊 Волна разведки: {parts[4]} ботов")
+        msg = f"🌊 Волна: {parts[4]} ботов за раз"
+        if s.get("on"):  # больше, чем сейчас идёт — добрать сразу
+            await c.answer("Добираю ботов в волну…")
+            try:
+                msg = await P.grow_wave(s, client(await prof(int(pid))))
+            except Exception as e:  # noqa: BLE001
+                msg += f"\n⚠️ не добрал: {h(e)}"
         await P.save(k, s)
-        return await _view(c, int(pid), k, note=f"🌊 Волна: {parts[4]} ботов за раз")
+        return await _view(c, int(pid), k, note=msg)
     cur = int(P.cfg(s, "wave_size"))
     opts = [5, 10, 15, 20, 30, 50]
     await show(c, "🌊 <b>Сколько ботов проверять за одну волну?</b>\nКаждому — своё объявление с бюджетом "

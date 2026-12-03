@@ -903,6 +903,36 @@ async def budget_step(s: dict, cl) -> None:
         s["checked"] = s.get("checked", 0) + (n - len(s["wave_ads"]))
 
 
+async def grow_wave(s: dict, cl) -> str:
+    """Волну увеличили (5 → 10): сразу добрать ботов в текущую волну до нового размера, если хватает денег."""
+    running = [x for x in s.get("wave_ads") or [] if s["ads"].get(x, {}).get("state") == "live"]
+    need = int(cfg(s, "wave_size")) - len(running)
+    if need <= 0 or not s.get("queue"):
+        return f"🌊 Волна: {cfg(s, 'wave_size'):g} ботов" + ("" if need <= 0 else " (очередь пуста)")
+    per = max(MIN_BUDGET, cfg(s, "scout_budget"))
+    try:
+        have = float((await cl.me()).get("remaining_budget") or 0)
+    except Exception:  # noqa: BLE001
+        have = 0.0
+    n = min(need, int(have // per), len(s["queue"]))
+    if n <= 0:
+        return f"🌊 Волна: {cfg(s, 'wave_size'):g} ботов — добрать не на что (свободно {have:g} TON)"
+    take, s["queue"] = s["queue"][:n], s["queue"][n:]
+    woke, fresh = [], []
+    for u in take:
+        aid = s["bots"].get(u, {}).get("parked")
+        if aid and await unpark(s, cl, aid, per):
+            woke.append(aid)
+        else:
+            fresh.append(u)
+    made = await start_scout(s, cl, [{"u": u} for u in fresh], False) if fresh else []
+    s["wave_ads"] = running + woke + made
+    s["wave_n"] = len(s["wave_ads"])
+    msg = f"🌊 Волна {s.get('wave') or 1}: добавил {len(woke) + len(made)} ботов — теперь {len(s['wave_ads'])}"
+    note(s, msg)
+    return msg
+
+
 async def tariff_texts(s: dict) -> str:
     """Тексты из тарифов Bedolaga: новые включаются, устаревшие (другие цены) и общие — выключаются."""
     from . import adtexts

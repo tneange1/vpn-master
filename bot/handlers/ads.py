@@ -107,10 +107,17 @@ async def ads_profile_done(event, values, ctx):
 
 
 @router.callback_query(F.data.startswith("ads:p:"))
-@guard()
 async def ads_profile(c: CallbackQuery):
     p = await prof(c.data.split(":")[2])
-    a = await client(p).me()
+    i = p.id
+    try:
+        a = await asyncio.wait_for(client(p).me(), 15)
+    except Exception as e:  # noqa: BLE001 — токен перевыпущен/сбой Telegram: профиль всё равно открываем
+        return await show(c, f"👤 <b>{h(p.name)}</b>\n\n❌ Telegram Ads не отвечает на этот токен:\n<code>{h(str(e)[:300])}</code>\n\n"
+                             "Если токен перевыпущен — замени его. Если профиль больше не нужен — удали.",
+                          kb([("🔑 Заменить токен", f"ads:tok:{i}")],
+                             [("🔑 Заменить токен", f"ads:tok:{i}"), ("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
+                             [("🔄 Ещё раз", f"ads:p:{i}"), ("⬅️ Профили", "ads")]))
     cur = a.get("currency")
     card = Card(f"👤 {p.name}", [
         ("Аккаунт", a.get("title")),
@@ -121,13 +128,12 @@ async def ads_profile(c: CallbackQuery):
         ("📢 На объявлениях", money(a.get("ads_budget"), cur)),
         ("💸 Потрачено всего", money(a.get("spent_budget"), cur)),
     ])
-    i = p.id
     await show(c, "", kb(
         [("📋 Объявления", f"ads:l:{i}:0"), ("➕ Новое объявление", f"ads:c:{i}", "success")],
         [("📊 Статистика", f"ads:st:{i}:7"), ("💸 Транзакции", f"ads:tx:{i}")],
         [("🎯 Аудитории", f"ads:au:{i}"), ("💱 Курс TON", f"ap:fx:{i}:-")],
         [("🤖 Автопилот (пресеты ботов)", f"ads:pr:{i}", "primary")],
-        [("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
+        [("🔑 Заменить токен", f"ads:tok:{i}"), ("🗑 Удалить профиль", f"ads:pdel:{i}", "danger")],
         [("⬅️ Профили", "ads")]), card=card)
 
 
@@ -161,7 +167,7 @@ async def ads_tok_done(event, values, ctx):
     try:
         await Ads(token).main_account()
     except (AdsError, httpx.HTTPError) as e:
-        return await say(event, f"❌ Токен не подошёл: <code>{h(e)}</code>", kb([("⬅️ Назад", f"ads:set:{p.id}")]))
+        return await say(event, f"❌ Токен не подошёл: <code>{h(e)}</code>", kb([("🔁 Ещё раз", f"ads:tok:{p.id}")], [("⬅️ К профилю", f"ads:p:{p.id}")]))
     p.token_enc, p.account_id = crypto.enc(token), None
     await db.save(p)
     await say(event, "✅ Токен обновлён.", kb([("👤 К профилю", f"ads:p:{p.id}")]))

@@ -117,10 +117,10 @@ async def _view(event, pid: int, k: str, note: str | None = None):
         [("📊 Пачки", f"ap:pk:{i}"), ("🔬 Разведка", f"ap:ads:{i}")],
         [("✍️ Тексты", f"ap:tx:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
         [("📅 Разведка в день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
-         ("💱 Курс TON", f"ap:fx:{i}")],
-        [(f"📦 Пачка: {P.cfg(s, 'pack_budget'):g} TON · "
+         ("⚙️ Настройки разведки", f"ap:ss:{i}")],
+        [(f"📦 Пачка: {P.cfg(s, 'pack_min'):g} ботов · {P.cfg(s, 'pack_budget'):g} TON · "
           + (f"{P.cfg(s, 'daily_pack'):g}%/день" if P.cfg(s, "daily_pack") else "без лимита"), f"ap:pbg:{i}")],
-        [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap")],
+        [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap"), ("💱 Курс TON", f"ap:fx:{i}")],
         [("🗑 Удалить / пересоздать", f"ap:del:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
         card=Card(f"🤖 Автопилот · {p['name']}", rows, note=note))
@@ -289,13 +289,18 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
             return await start_form(c, state, "ap_pbown", ctx={"pid": int(pid), "k": k})
         if what == "d" and v == "own":
             return await start_form(c, state, "ap_dpown", ctx={"pid": int(pid), "k": k, "what": "pack"})
-        if what == "b":
+        if what == "n" and v == "own":
+            return await start_form(c, state, "ap_psize", ctx={"pid": int(pid), "k": k})
+        if what == "n":
+            s["cfg"]["pack_min"] = s["cfg"]["pack_size"] = int(v)
+            P.note(s, f"📦 Пачка собирается из {v} ботов одного класса")
+        elif what == "b":
             s["cfg"]["pack_budget"] = float(v)
         else:
             await _set_daily(s, client(await prof(int(pid))), "pack", float(v))
         await P.save(k, s)
-    b, d = P.cfg(s, "pack_budget"), P.cfg(s, "daily_pack")
-    await show(c, "📦 <b>Бюджет новой пачки</b> (10 проверенных ботов одного класса)\n\n"
+    b, d, n = P.cfg(s, "pack_budget"), P.cfg(s, "daily_pack"), int(P.cfg(s, "pack_min"))
+    await show(c, f"📦 <b>Пачка</b> — собирается, когда наберётся <b>{n}</b> проверенных ботов одного класса\n\n"
                   f"Сейчас: <b>{b:g} TON</b>, в день — <b>{(f'{d:g}%' if d else 'без лимита')}</b>"
                   + (f" (≈ {b * d / 100:g} TON)" if d else "") + "\n\n"
                   "«1 — сам пополню»: пачка создаётся с минимумом, докидываешь сам — в кабинете Ads или кнопкой "
@@ -310,6 +315,9 @@ async def pack_budget(c: CallbackQuery, state: FSMContext):
                   [((("✅ " if d == x else "") + f"{x}%/день"), f"ap:pbg:{pid}:{k}:d:{x}") for x in (40, 50)]
                   + [(("✅ " if d not in (0, 20, 30, 40, 50) else "") + "✏️ Своё"
                       + (f" ({d:g}%)" if d not in (0, 20, 30, 40, 50) else ""), f"ap:pbg:{pid}:{k}:d:own")],
+                  [((("✅ " if n == x else "") + f"{x} ботов"), f"ap:pbg:{pid}:{k}:n:{x}") for x in (5, 6, 8, 10)]
+                  + [(("✅ " if n not in (5, 6, 8, 10) else "") + "✏️ Своё"
+                      + (f" ({n:g})" if n not in (5, 6, 8, 10) else ""), f"ap:pbg:{pid}:{k}:n:own")],
                   [(f"🏷 Классы пачек: 💚 до {P.cfg(s, 'b_cheap'):g} · ❤️ от {P.cfg(s, 'b_mid'):g}", f"ap:cls:{pid}:{k}")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
@@ -355,6 +363,20 @@ async def classes_done(event, values, ctx):
         P.note(s, f"🏷 Классы: 💚 до {lo:g}, 💛 меньше {hi:g}, ❤️ от {hi:g}" + (f" — пересортировал {moved} ботов" if moved else ""))
         await P.save(ctx["k"], s)
     await say(event, _cls_text(s) + (f"\n\n✅ Пересортировал ботов: {moved}" if moved else ""), back)
+
+
+@form("ap_psize", "📦 Размер пачки", [Field("v", "Из скольких ботов собирать пачку? (от 2 до 50)", "num")])
+async def pack_size_own(event, values, ctx):
+    v = int(float(values["v"]))
+    back = kb([("⬅️ Пачка", f"ap:pbg:{ctx['pid']}:{ctx['k']}")])
+    if not 2 <= v <= 50:
+        return await say(event, "❌ Нужно число от 2 до 50.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        s["cfg"]["pack_min"] = s["cfg"]["pack_size"] = v
+        P.note(s, f"📦 Пачка собирается из {v} ботов одного класса")
+        await P.save(ctx["k"], s)
+    await say(event, f"✅ Пачка будет собираться из {v} ботов одного класса.", back)
 
 
 @form("ap_pbown", "📦 Бюджет пачки", [Field("v", "Сколько TON выделять на новую пачку (минимум 1):", "num")])
@@ -413,11 +435,11 @@ async def wave_size(c: CallbackQuery):
         await P.save(k, s)
         return await _view(c, int(pid), k, note=msg)
     cur = int(P.cfg(s, "wave_size"))
-    opts = [5, 10, 15, 20, 30, 50]
+    opts = [5, 10, 15, 20, 30, 50, 100]
     await show(c, "🌊 <b>Сколько ботов проверять за одну волну?</b>\nКаждому — своё объявление с бюджетом "
                   f"{P.cfg(s, 'scout_budget'):g} TON. Следующая волна — когда эта закончится.",
-               kb([((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[:3]],
-                  [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[3:]],
+               kb([((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[:4]],
+                  [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[4:]],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
 
@@ -608,25 +630,112 @@ async def dedupe(c: CallbackQuery):
 
 @router.callback_query(F.data.startswith("ap:ads:"))
 async def ads_list(c: CallbackQuery):
-    _, _, pid, k = c.data.split(":")
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    page = int(parts[4]) if len(parts) > 4 else 0
     s = await P.load(k)
-    try:  # сверка с кабинетом: удалённые в Ads — убрать из списка, незнакомые — подхватить
-        await P.sync(s, client(await prof(int(pid))))
-        await P.save(k, s)
-    except Exception:  # noqa: BLE001
-        pass
+    if not page:
+        try:  # сверка с кабинетом: удалённые в Ads — убрать из списка, незнакомые — подхватить
+            await P.sync(s, client(await prof(int(pid))))
+            await P.save(k, s)
+        except Exception:  # noqa: BLE001
+            pass
     cur = await _cur(int(pid))
+    rate = (s.get("rate") or {}).get("rub")
+    # по каждому боту — последнее объявление разведки (живое первым)
+    rank = {"live": 0, "parked": 1, "retiring": 2, "gone": 3}
+    best: dict[str, tuple[str, dict]] = {}
+    for aid, a in s["ads"].items():
+        if a["kind"] != "scout" or not a["bots"]:
+            continue
+        u = a["bots"][0]
+        old = best.get(u)
+        if not old or (rank.get(a.get("state"), 9), -a.get("created", 0)) < (rank.get(old[1].get("state"), 9), -old[1].get("created", 0)):
+            best[u] = (aid, a)
+    items = sorted(best.items(), key=lambda x: (rank.get(x[1][1].get("state"), 9), x[0]))
+    per = 12
+    chunk = items[page * per:(page + 1) * per]
+    st_icon = {"live": "▶️", "parked": "💤", "retiring": "⏹", "gone": "🗑"}
     lines, btns = [], []
-    for aid, a in sorted(P.live(s), key=lambda x: (x[1]["kind"] != "pack", x[1]["name"])):
-        st = a["s"]
-        ec = P._ecpm(st)
-        lines.append(f"<b>#{aid}</b> {h(a['name'])}{' 🔒' if a.get('locked') else ''} · CPM {a['cpm']:g}: 👁 {st['views']} · 👆 {st['clicks']} · 💸 {money(st['spent'], cur)}"
-                     + (f" · 1000 пок. ≈ {ec:.2f}" if ec else "") + f" · 👤 {st['regs']}"
-                     + (f" · 💳 {st.get('paid', 0)}" if st.get("paid") else "")
-                     + (f" · {st.get('revenue', 0):,.0f} ₽".replace(",", " ") if st.get("revenue") else ""))
-        btns.append((f"#{aid} " + a["name"][:26], f"ap:c:{pid}:{k}:{aid}"))
-    rows = [btns[i:i + 2] for i in range(0, min(len(btns), 40), 2)] + [[("⬅️ Автопилот", f"ap:v:{pid}:{k}")]]
-    await show(c, "📦 <b>Живые объявления автопилота</b>\n\n" + ("\n".join(lines[:60]) or "нет"), kb(*rows))
+    for u, (aid, a) in chunk:
+        st, b = a["s"], s["bots"].get(u, {})
+        v, cl_ = st.get("views", 0), st.get("clicks", 0)
+        ctr = f"{cl_ * 100 / v:.2f}%" if v else "—"
+        status = ("🧊 холд" if b.get("cool_until") else "🚫 выбыл" if b.get("bad", 0) >= 2
+                  else P.CLS.get(b.get("cls"), "") if b.get("cls") else "")
+        roi = ""
+        if rate and st.get("spent"):
+            roi = f" · окуп. {(st.get('revenue') or 0) / (st['spent'] * rate) * 100 - 100:+.0f}%"
+        found = a.get("found") or b.get("found")
+        lim = a.get("daily")
+        lines.append(
+            f"{st_icon.get(a.get('state'), '')} <b>@{h(u)}</b> #{aid} {status}\n"
+            f"   CPM сейчас {a.get('cpm', 0):g}" + (f" · цена найдена {found:g}" if found else " · цена ищется")
+            + (" 🔒" if a.get("locked") else "") + (f" · лимит/день {lim:g}" if lim else "") + "\n"
+            f"   👁 {v} · 👆 {cl_} (CTR {ctr}) · 💸 {money(st.get('spent', 0), cur)}"
+            + (f" из {a['budget']:g}" if a.get("budget") else "") + "\n"
+            f"   👤 рег. {st.get('regs', 0)} · 💳 покупок {st.get('paid', 0)}"
+            + (f" · {st.get('revenue', 0):,.0f} ₽".replace(",", " ") if st.get("revenue") else "") + roi)
+        btns.append((f"@{u}"[:28], f"ap:c:{pid}:{k}:{aid}"))
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    nav = ([("◀️", f"ap:ads:{pid}:{k}:{page - 1}")] if page else []) + \
+          ([("▶️", f"ap:ads:{pid}:{k}:{page + 1}")] if len(items) > (page + 1) * per else [])
+    if nav:
+        rows.append(nav)
+    rows.append([("⚙️ Настройки разведки", f"ap:ss:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")])
+    live_n = sum(1 for _, (_, a) in items if a.get("state") == "live")
+    await show(c, f"🔬 <b>Разведка</b> — ботов {len(items)}, идёт сейчас {live_n}"
+                  + (f" · стр. {page + 1}/{-(-len(items) // per)}" if len(items) > per else "") + "\n"
+                  "▶️ идёт · 💤 ждёт волну · ⏹ закончена (удаляется) · 🗑 удалена\n\n"
+                  + ("\n\n".join(lines) or "Пока пусто — разведка начнётся со следующей волной."), kb(*rows))
+
+
+@router.callback_query(F.data.startswith("ap:ss:"))
+@locked
+async def scout_settings(c: CallbackQuery, state: FSMContext):
+    parts = c.data.split(":")
+    pid, k = parts[2], parts[3]
+    s = await P.load(k)
+    if len(parts) > 5:
+        what, v = parts[4], parts[5]
+        if what == "v" and v == "own":
+            return await start_form(c, state, "ap_sviews", ctx={"pid": int(pid), "k": k})
+        if what == "f":
+            s["cfg"]["farm"] = 0 if P.cfg(s, "farm") else 1
+            P.note(s, "🕵️ Проверка накрутки по кликам: " + ("включена" if s["cfg"]["farm"] else "выключена"))
+        elif what == "v":
+            s["cfg"]["scout_views"] = int(v)
+            P.note(s, f"🔬 Бот идёт в пачку после {v} показов")
+        await P.save(k, s)
+    farm, sv = P.cfg(s, "farm"), int(P.cfg(s, "scout_views"))
+    opts = [1, 50, 100, 200, 400]
+    await show(c, "⚙️ <b>Настройки разведки</b>\n\n"
+                  f"• <b>В пачку после {sv} показов</b> — как только у бота пошли показы и набралось столько, "
+                  "цена считается найденной: разведка встаёт в hold, остаток на аккаунт, бот ждёт пачку своего класса. "
+                  "(Или раньше — если потратил свой дневной %.)\n"
+                  f"• <b>Проверка накрутки: {'✅ включена' if farm else '⬜ выключена'}</b> — на "
+                  f"{P.cfg(s, 'farm_views'):g}+ показов кликов меньше {P.cfg(s, 'min_ctr'):g}% → бот накручен, "
+                  "в пачку не берём (холд на сутки). Выключишь — в пачку пойдут все, у кого были показы.",
+               kb([((("✅ " if sv == x else "") + f"{x} пок."), f"ap:ss:{pid}:{k}:v:{x}") for x in opts[:3]],
+                  [((("✅ " if sv == x else "") + f"{x} пок."), f"ap:ss:{pid}:{k}:v:{x}") for x in opts[3:]]
+                  + [(("✅ " if sv not in opts else "") + "✏️ Своё" + (f" ({sv})" if sv not in opts else ""),
+                      f"ap:ss:{pid}:{k}:v:own")],
+                  [(("✅ Проверка накрутки: вкл" if farm else "⬜ Проверка накрутки: выкл"), f"ap:ss:{pid}:{k}:f:x")],
+                  [("🔬 Разведка", f"ap:ads:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+@form("ap_sviews", "🔬 Порог показов", [Field("v", "После скольких показов бот идёт в пачку? (от 1)", "num")])
+async def scout_views_own(event, values, ctx):
+    v = int(float(values["v"]))
+    back = kb([("⬅️ Настройки разведки", f"ap:ss:{ctx['pid']}:{ctx['k']}")])
+    if v < 1:
+        return await say(event, "❌ Нужно число от 1.", back)
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        s["cfg"]["scout_views"] = v
+        P.note(s, f"🔬 Бот идёт в пачку после {v} показов")
+        await P.save(ctx["k"], s)
+    await say(event, f"✅ Бот идёт в пачку после {v} показов.", back)
 
 
 @router.callback_query(F.data.startswith("ap:log:"))

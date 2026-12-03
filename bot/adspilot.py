@@ -35,7 +35,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 2.0, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0.5, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "scout_spend_pct": 40, "scout_views": 400, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0.5, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 1, "farm_views": 400, "scout_spend_pct": 40, "scout_views": 400, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -1126,7 +1126,7 @@ def _verdict(s: dict, st: dict, avg: float | None, bots: int = 1) -> str | None:
 def _farm(s: dict, st: dict) -> str | None:
     """Накрутка: показов достаточно, а кликов почти нет — живых людей там нет."""
     v, ctr = st.get("views") or 0, cfg(s, "min_ctr")
-    if ctr and v >= cfg(s, "scout_views") and (st.get("clicks") or 0) * 100 / v < ctr:
+    if cfg(s, "farm") and ctr and v >= cfg(s, "farm_views") and (st.get("clicks") or 0) * 100 / v < ctr:
         return f"похоже на накрутку: 👁 {v}, кликов {st.get('clicks') or 0} ({(st.get('clicks') or 0) * 100 / v:.2f}% < {ctr:g}%)"
     return None
 

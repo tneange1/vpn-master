@@ -83,7 +83,8 @@ def _build(name: str, rows: list[dict], reserve: list[dict]) -> dict:
             part = items[n:n + CHUNK]
             gname = key if len(items) <= CHUNK else f"{key} ({n // CHUNK + 1})"
             groups.append({"name": gname, "tier": tier,
-                           "bots": [{"u": r["u"], "mau": r.get("mau")} for r in part]})
+                           "bots": [{"u": r["u"], "mau": r.get("mau"), **({"title": r["title"]} if r.get("title") else {})}
+                                    for r in part]})
     used = {r["u"].lower() for r in clean}
     res = [r for r in reserve if r["u"] and r["u"].lower() not in used]
     return {"name": name[:80], "created": time.time(), "tiers": tiers, "groups": groups,
@@ -100,7 +101,7 @@ def _num(v):
 def parse_xlsx(data: bytes, name: str) -> dict:
     import openpyxl
     wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-    rows, reserve, loose = [], [], []
+    rows, reserve, loose, skipped = [], [], [], []
     for ws in wb.worksheets:
         is_res = bool(re.search(r"резерв|reserve|запас", ws.title, re.I))
         cols, header_done = {}, False
@@ -108,7 +109,8 @@ def parse_xlsx(data: bytes, name: str) -> dict:
             cells = ["" if v is None else str(v).strip() for v in r]
             if not header_done:
                 low = [c.lower() for c in cells]
-                ui = next((i for i, c in enumerate(low) if re.search(r"юзернейм|username|^бот|^bot|логин", c)), None)
+                ui = next((i for i, c in enumerate(low)  # заголовок — короткая ячейка, не строка-пояснение
+                           if len(c) <= 30 and re.search(r"юзернейм|username|^бот|^bot|логин", c)), None)
                 if ui is not None:
                     cols = {"u": ui}
                     for i, c in enumerate(low):
@@ -120,6 +122,10 @@ def parse_xlsx(data: bytes, name: str) -> dict:
                             cols["mau"] = i
                         elif re.search(r"\bcpm\b|цена", c):
                             cols["cpm"] = i
+                        elif re.search(r"^название|^title|^имя", c):
+                            cols["title"] = i
+                        elif re.search(r"пометк|примечан|исключ|^note|^skip|^comment", c):
+                            cols["note"] = i
                     header_done = True
                     continue
                 for c in cells:  # строки вида «@a, @b, …» (лист «для вставки»)
@@ -131,9 +137,16 @@ def parse_xlsx(data: bytes, name: str) -> dict:
             if not u:
                 continue
             g = lambda k: cells[cols[k]] if k in cols and cols[k] < len(cells) else ""  # noqa: E731
-            item = {"u": u, "mau": _num(g("mau")), "group": g("group"), "sub": g("sub"), "cpm": _num(g("cpm"))}
+            item = {"u": u, "mau": _num(g("mau")), "group": g("group"), "sub": g("sub"), "cpm": _num(g("cpm")),
+                    "title": g("title")[:64]}
+            if g("note"):  # строка с пометкой («иранская аудитория», «не VPN»…) — не берём
+                skipped.append(f"@{u} — {g('note')[:40]}")
+                continue
             (reserve if is_res else rows).append(item)
-    return _build(name, rows or loose, reserve)
+    p = _build(name, rows or loose, reserve)
+    if skipped:
+        p["skipped"] = skipped
+    return p
 
 
 def parse_json(data: bytes, name: str) -> dict:

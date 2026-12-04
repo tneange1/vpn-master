@@ -26,6 +26,10 @@ class AdsPresetUpload(StatesGroup):
     file = State()
 
 
+class AdsPresetAdd(StatesGroup):
+    file = State()
+
+
 def _mau(g) -> str:
     v = [b["mau"] for b in g["bots"] if b.get("mau")]
     if not v:
@@ -85,8 +89,12 @@ async def upload_got(m: Message, state: FSMContext, bot: Bot):
         return await say(m, f"❌ Не разобрал пресет: <code>{h(e)}</code>", kb([("🔁 Ещё раз", f"ads:pu:{pid}")]))
     k = await ap.new_id()
     await ap.save(k, preset)
-    await _view(m, pid, k, note=f"✅ Загружен: {sum(len(g['bots']) for g in preset['groups'])} ботов → "
-                                 f"{len(preset['groups'])} кампаний" + (f", в резерве {len(preset['reserve'])}" if preset["reserve"] else ""))
+    sk = preset.pop("skipped", None)
+    if sk:
+        await ap.save(k, preset)
+    await _view(m, pid, k, note=f"✅ Загружен: {sum(len(g['bots']) for g in preset['groups'])} ботов"
+                                 + (f", в резерве {len(preset['reserve'])}" if preset["reserve"] else "")
+                                 + (f"\n⏭ Пропустил с пометкой ({len(sk)}): " + h(", ".join(sk[:12])) if sk else ""))
 
 
 # ------------------------------------------------------------------ карточка пресета
@@ -546,7 +554,8 @@ async def _bots_screen(event, pid: str, k: str, page: int, note: str | None = No
           ([("▶️", f"ads:pb:{pid}:{k}:{page + 1}")] if len(us) > (page + 1) * per else [])
     if nav:
         rows.append(nav)
-    rows.append([("➕ Добавить ботов", f"ads:pba:{pid}:{k}"), ("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
+    rows.append([("➕ Добавить ботов", f"ads:pba:{pid}:{k}"), ("📄 Из файла", f"ads:pbf:{pid}:{k}")])
+    rows.append([("🔤 Найти арабских", f"ads:pbr:{pid}:{k}")])
     rows.append([("⬅️ К пресету", f"ads:pv:{pid}:{k}")])
     txt = (f"{note}\n\n" if note else "") + f"✏️ <b>Боты пресета «{h(p['name'])}»</b> — {len(us)}\n" \
           "Нажми на бота — уберу его из пресета. Если по нему идёт реклама автопилота — она встанет в hold и удалится."
@@ -635,7 +644,11 @@ async def preset_arabic(c: CallbackQuery):
     await show(c, f"🔤 Проверяю названия {len(us)} ботов…", None)
     cl = client(await prof(int(pid)))
     found = []
+    titles = {b["u"]: b.get("title") or "" for g in p["groups"] for b in g["bots"]}
     for u in us:
+        if _ARABIC.search(titles.get(u, "")):  # название уже есть из файла — без запроса
+            found.append(u)
+            continue
         try:
             info = await cl.bot("@" + u)
         except Exception:  # noqa: BLE001
@@ -649,3 +662,40 @@ async def preset_arabic(c: CallbackQuery):
     await show(c, f"🔤 <b>С арабским в названии/описании: {len(found)}</b>\n" + ", ".join("@" + h(u) for u in found)
                + "\n\nУбрать их из пресета? Их реклама автопилота встанет в hold и удалится.",
                kb([("🗑 Убрать всех", f"ads:pbr:{pid}:{k}:y", "danger")], [("✖️ Нет", f"ads:pb:{pid}:{k}:0")]))
+
+
+@router.callback_query(F.data.startswith("ads:pbf:"))
+async def preset_add_file(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await state.set_state(AdsPresetAdd.file)
+    await state.update_data(pid=pid, k=k)
+    await show(c, "📄 <b>Добавить ботов из файла</b>\nПришли xlsx / json / txt — как при загрузке пресета. "
+                  "Строки с пометкой («иранская аудитория», «не VPN») пропущу, кто уже есть — не задвою.",
+               kb([("✖️ Отмена", f"ads:pb:{pid}:{k}:0")]))
+
+
+@router.message(AdsPresetAdd.file)
+async def preset_add_file_got(m: Message, state: FSMContext, bot: Bot):
+    d = await state.get_data()
+    await state.clear()
+    pid, k = d["pid"], d["k"]
+    try:
+        if m.document:
+            if (m.document.file_size or 0) > 5 * 1024 * 1024:
+                raise ValueError("файл больше 5 МБ")
+            src = ap.parse((await bot.download(m.document)).read(), m.document.file_name or "file")
+        else:
+            src = ap.parse_text(m.text or "", "x")
+    except Exception as e:  # noqa: BLE001
+        return await _bots_screen(m, pid, k, 0, note=f"❌ Не разобрал файл: <code>{h(e)}</code>")
+    p = await ap.get(k)
+    names = [b["u"] for g in src["groups"] for b in g["bots"]]
+    banned = {x.lower() for x in p.get("banned") or []}
+    new = ap.add_bots(p, [u for u in names if u.lower() not in banned])
+    await ap.save(k, p)
+    sk = src.get("skipped") or []
+    msg = (f"📄 В файле {len(names)} ботов: добавил {len(new)}, уже были {len(names) - len(new) - sum(1 for u in names if u.lower() in banned)}"
+           + (f", раньше убраны тобой — {sum(1 for u in names if u.lower() in banned)}" if banned & {u.lower() for u in names} else "")
+           + (f"\n⏭ С пометкой пропустил ({len(sk)}): " + ", ".join(sk[:10]) if sk else "")
+           + ("\nАвтопилот возьмёт новых в следующие волны." if new else ""))
+    await _bots_screen(m, pid, k, 10**6, note=h(msg))

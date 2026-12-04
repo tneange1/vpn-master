@@ -113,14 +113,17 @@ async def _view(event, pid: int, k: str, note: str | None = None):
     i = f"{pid}:{k}"
     await show(event, "", kb(
         [("⏸ Выключить" if s.get("on") else "▶️ Включить", f"ap:on:{i}"),
-         (f"🌊 Волна: {P.cfg(s, 'wave_size'):g} ботов", f"ap:ws:{i}")],
+         ((f"🌊 Волна: {P.cfg(s, 'wave_size'):g} ботов" if P.cfg(s, "wave_size") else "🌊 Волна: на все деньги"),
+          f"ap:ws:{i}")],
         [("📊 Пачки", f"ap:pk:{i}"), ("🔬 Разведка", f"ap:ads:{i}")],
         [("✍️ Тексты", f"ap:tx:{i}"), ("📜 Лог решений", f"ap:log:{i}")],
-        [("📅 Разведка в день: " + (f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
+        [("📅 Разведка в день: " + (f"{P.cfg(s, 'daily_scout_ton'):g} TON" if P.cfg(s, "daily_scout_ton") else
+                                    f"{P.cfg(s, 'daily_scout'):g}%" if P.cfg(s, "daily_scout") else "без лимита"), f"ap:dp:{i}"),
          ("⚙️ Настройки разведки", f"ap:ss:{i}")],
         [(f"📦 Пачка: {P.cfg(s, 'pack_min'):g} ботов · {P.cfg(s, 'pack_budget'):g} TON · "
           + (f"{P.cfg(s, 'daily_pack'):g}%/день" if P.cfg(s, "daily_pack") else "без лимита"), f"ap:pbg:{i}")],
         [("📬 Куда слать: " + dest.label(await dest.get("ads")), "dst:ads:ap"), ("💱 Курс TON", f"ap:fx:{i}")],
+        [("✏️ Название", f"ap:rn:{i}"), ("🤖 Боты автопилота", f"ads:pb:{pid}:{k}:0")],
         [("🗑 Удалить / пересоздать", f"ap:del:{i}", "danger")],
         [("⬅️ К пресету", f"ads:pv:{pid}:{k}")]),
         card=Card(f"🤖 Автопилот · {p['name']}", rows, note=note))
@@ -437,10 +440,27 @@ async def wave_size(c: CallbackQuery):
     cur = int(P.cfg(s, "wave_size"))
     opts = [5, 10, 15, 20, 30, 50, 100]
     await show(c, "🌊 <b>Сколько ботов проверять за одну волну?</b>\nКаждому — своё объявление с бюджетом "
-                  f"{P.cfg(s, 'scout_budget'):g} TON. Следующая волна — когда эта закончится.",
+                  f"{P.cfg(s, 'scout_budget'):g} TON. Следующая волна — когда эта закончится.\n\n"
+                  "«💰 На все деньги» — сколько TON на балансе, столько ботов сразу: 100 TON и 100 ботов → все 100; "
+                  "50 TON → первые 50, остальные — когда разведка вернёт деньги.",
                kb([((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[:4]],
                   [((("✅ " if cur == x else "") + str(x)), f"ap:ws:{pid}:{k}:{x}") for x in opts[4:]],
+                  [(("✅ " if not cur else "") + "💰 На все деньги", f"ap:ws:{pid}:{k}:0")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+@router.callback_query(F.data.startswith("ap:rn:"))
+async def rename(c: CallbackQuery, state: FSMContext):
+    _, _, pid, k = c.data.split(":")
+    await start_form(c, state, "ap_rename", ctx={"pid": int(pid), "k": k})
+
+
+@form("ap_rename", "✏️ Название", [Field("name", "Новое название автопилота (пресета):")])
+async def rename_done(event, values, ctx):
+    p = await ap.get(ctx["k"])
+    old, p["name"] = p["name"], values["name"].strip()[:60] or p["name"]
+    await ap.save(ctx["k"], p)
+    await say(event, f"✅ «{h(old)}» → «{h(p['name'])}»", kb([("⬅️ Автопилот", f"ap:v:{ctx['pid']}:{ctx['k']}")]))
 
 
 @router.callback_query(F.data.startswith("ap:del:"))
@@ -703,16 +723,22 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
         if what == "f":
             s["cfg"]["farm"] = 0 if P.cfg(s, "farm") else 1
             P.note(s, "🕵️ Проверка накрутки по кликам: " + ("включена" if s["cfg"]["farm"] else "выключена"))
+        elif what == "s":
+            s["cfg"]["cpm_step"] = float(v)
+            P.note(s, f"🪜 Шаг подъёма CPM: +{v}")
         elif what == "v":
             s["cfg"]["scout_views"] = int(v)
             P.note(s, f"🔬 Бот идёт в пачку после {v} показов")
         await P.save(k, s)
-    farm, sv = P.cfg(s, "farm"), int(P.cfg(s, "scout_views"))
+    farm, sv, step = P.cfg(s, "farm"), int(P.cfg(s, "scout_views")), P.cfg(s, "cpm_step")
     opts = [1, 50, 100, 200, 400]
     await show(c, "⚙️ <b>Настройки разведки</b>\n\n"
                   f"• <b>В пачку после {sv} показов</b> — как только у бота пошли показы и набралось столько, "
                   "цена считается найденной: разведка встаёт в hold, остаток на аккаунт, бот ждёт пачку своего класса. "
                   "(Или раньше — если потратил свой дневной %.)\n"
+                  f"• <b>Шаг CPM: +{step:g}</b> — старт всегда 0.10; нет показов — поднимаю на шаг раз в "
+                  f"{P.cfg(s, 'every_min'):g} мин (полчаса без показов — разово +{P.cfg(s, 'big_step'):g}), "
+                  "показы пошли — цена найдена, дальше не поднимаю.\n"
                   f"• <b>Проверка накрутки: {'✅ включена' if farm else '⬜ выключена'}</b> — на "
                   f"{P.cfg(s, 'farm_views'):g}+ показов кликов меньше {P.cfg(s, 'min_ctr'):g}% → бот накручен, "
                   "в пачку не берём (холд на сутки). Выключишь — в пачку пойдут все, у кого были показы.",
@@ -720,6 +746,8 @@ async def scout_settings(c: CallbackQuery, state: FSMContext):
                   [((("✅ " if sv == x else "") + f"{x} пок."), f"ap:ss:{pid}:{k}:v:{x}") for x in opts[3:]]
                   + [(("✅ " if sv not in opts else "") + "✏️ Своё" + (f" ({sv})" if sv not in opts else ""),
                       f"ap:ss:{pid}:{k}:v:own")],
+                  [((("✅ " if abs(step - x) < 1e-9 else "") + f"шаг +{x:g}"), f"ap:ss:{pid}:{k}:s:{x}")
+                   for x in (0.05, 0.1, 0.5)],
                   [(("✅ Проверка накрутки: вкл" if farm else "⬜ Проверка накрутки: выкл"), f"ap:ss:{pid}:{k}:f:x")],
                   [("🔬 Разведка", f"ap:ads:{pid}:{k}"), ("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
 
@@ -1012,21 +1040,46 @@ async def daily_pick(c: CallbackQuery, state: FSMContext):
     s = await P.load(k)
     if len(parts) > 4 and parts[4] == "own":
         return await start_form(c, state, "ap_dpown", ctx={"pid": int(pid), "k": k, "what": "scout"})
+    if len(parts) > 4 and parts[4] == "ton":
+        return await start_form(c, state, "ap_dpton", ctx={"pid": int(pid), "k": k})
     if len(parts) > 4:
         await c.answer("Ставлю лимиты…")
+        s["cfg"]["daily_scout_ton"] = 0
         msg = await _set_daily(s, client(await prof(int(pid))), "scout", float(parts[4]))
         await P.save(k, s)
         return await _view(c, int(pid), k, note=msg)
-    cur = P.cfg(s, "daily_scout")
+    ton = P.cfg(s, "daily_scout_ton")
+    cur = -1 if ton else P.cfg(s, "daily_scout")
     opts = [0, 10, 20, 30, 40, 50]
     await show(c, "📅 <b>Разведка: сколько тратить в день</b>\nПроцент от бюджета каждого объявления разведки "
                   "(у пачек — свой, в «📦 Пачка»).\nПример: бюджет 1 TON и 20% → не больше 0.20 TON в день.\n"
                   "Своё значение для одного объявления — в его карточке «📅 Дневной лимит».",
                kb([((("✅ " if cur == x else "") + (f"{x}%" if x else "без лимита")), f"ap:dp:{pid}:{k}:{x}") for x in opts[:3]],
                   [((("✅ " if cur == x else "") + f"{x}%"), f"ap:dp:{pid}:{k}:{x}") for x in opts[3:]],
-                  [(("✅ " if cur not in opts else "") + "✏️ Своё" + (f" ({cur:g}%)" if cur not in opts else ""),
-                    f"ap:dp:{pid}:{k}:own")],
+                  [(("✅ " if cur not in opts and not ton else "") + "✏️ Свой %"
+                    + (f" ({cur:g}%)" if cur not in opts and not ton else ""), f"ap:dp:{pid}:{k}:own"),
+                   (("✅ " if ton else "") + "✏️ Своё в TON" + (f" ({ton:g})" if ton else ""), f"ap:dp:{pid}:{k}:ton")],
                   [("⬅️ Автопилот", f"ap:v:{pid}:{k}")]))
+
+
+@form("ap_dpton", "📅 Разведка в день, TON", [Field("v", "Сколько TON в день может тратить каждое объявление разведки? "
+                                                         "(например <code>0.2</code>; 0 — вернуться к процентам)", "num")])
+async def daily_ton(event, values, ctx):
+    v = max(0.0, float(values["v"]))
+    back = kb([("⬅️ Автопилот", f"ap:v:{ctx['pid']}:{ctx['k']}")])
+    async with P.lock(ctx["k"]):
+        s = await P.load(ctx["k"])
+        s["cfg"]["daily_scout_ton"] = v
+        cl = client(await prof(ctx["pid"]))
+        n = 0
+        for aid, a in list(s["ads"].items()):
+            if a.get("state") == "live" and a["kind"] == "scout" and a.get("daily_pct") is None:
+                n += (await P.apply_daily(s, cl, aid)) is not None
+        msg = (f"📅 Разведка: в день {v:g} TON на объявление — обновил у {n}" if v
+               else "📅 Разведка: снова в процентах от бюджета")
+        P.note(s, msg)
+        await P.save(ctx["k"], s)
+    await say(event, "✅ " + msg, back)
 
 
 async def _set_daily(s: dict, cl, what: str, v: float) -> str:

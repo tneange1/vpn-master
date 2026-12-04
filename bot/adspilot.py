@@ -35,7 +35,7 @@ DEFAULTS = {
     "cheap": 1.0, "mid": 3.0, "scout_budget": 1.0, "scout_cpm": 0.1, "pack_size": 10, "pack_budget": 10.0,
     "rotate_h": 24, "max_scout": 100, "autodelete": 1, "cpm_step": 0.1, "cpm_max": 5.0,
     "wave_max_h": 24, "b_cheap": 2.0, "b_mid": 3.0, "wave_views": 2000, "check_min": 10,
-    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0.5, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 1, "farm_views": 400, "scout_spend_pct": 40, "scout_views": 400, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
+    "roi_kill": -80, "topup": 1, "daily_scout": 40, "daily_pack": 40, "pack_min": 10, "every_min": 5, "keep_topup": 0, "hold": 0, "outbid_step": 0.1, "big_step": 0.5, "big_after_min": 30, "stall_min": 30, "wave_size": 10, "cool_h": 24, "farm": 1, "farm_views": 400, "daily_scout_ton": 0, "scout_spend_pct": 40, "scout_views": 400, "min_ctr": 0.3, "pack_wait_h": 1, "rechecks": 1,
 }
 WARMUPS = [1, 2, 3, 6, 8, 12, 16, 24]  # часы разведки на выбор
 # Пресеты подбора цены: как часто смотреть показы и шагать CPM (+0.10 без показов, −0.10 пока идут, пропали — назад)
@@ -243,6 +243,8 @@ async def _create(s: dict, cl, name: str, bots: list[str], cpm: float, budget: f
         budget = MIN_BUDGET
     pct = cfg(s, "daily_scout" if kind == "scout" else "daily_pack")
     daily = round(budget * pct / 100, 2) if budget and 0 < pct < 100 else None  # 1 TON и 20% → 0.20
+    if kind == "scout" and cfg(s, "daily_scout_ton"):  # своя сумма TON в день вместо процента
+        daily = min(budget, cfg(s, "daily_scout_ton")) if budget else cfg(s, "daily_scout_ton")
     ad, err = None, None
     for _ in range(5):
         try:
@@ -744,6 +746,8 @@ async def unpark(s: dict, cl, aid: str, budget: float) -> bool:
             await cl.ad_budget(int(aid), budget, True)
         pct = daily_pct(s, a)
         extra = {"daily_budget_limit": round(budget * pct / 100, 2)} if budget and 0 < pct < 100 else {}
+        if a["kind"] == "scout" and cfg(s, "daily_scout_ton") and a.get("daily_pct") is None:
+            extra = {"daily_budget_limit": cfg(s, "daily_scout_ton")}
         try:
             await cl.edit_ad(int(aid), is_paused=False, **extra)
         except Exception:  # noqa: BLE001
@@ -921,7 +925,7 @@ async def budget_step(s: dict, cl) -> None:
 async def grow_wave(s: dict, cl) -> str:
     """Волну увеличили (5 → 10): сразу добрать ботов в текущую волну до нового размера, если хватает денег."""
     running = [x for x in s.get("wave_ads") or [] if s["ads"].get(x, {}).get("state") == "live"]
-    need = int(cfg(s, "wave_size")) - len(running)
+    need = (int(cfg(s, "wave_size")) or 10**6) - len(running)  # 0 — «на все деньги»
     if need <= 0 or not s.get("queue"):
         return f"🌊 Волна: {cfg(s, 'wave_size'):g} ботов" + ("" if need <= 0 else " (очередь пуста)")
     per = max(MIN_BUDGET, cfg(s, "scout_budget"))
@@ -1137,7 +1141,8 @@ def scout_ready(s: dict, a: dict) -> str | None:
     if a.get("found") and st["views"] >= cfg(s, "scout_views"):
         return "views"
     bud, pct = a.get("budget") or cfg(s, "scout_budget"), daily_pct(s, a) or 100
-    if bud and st["spent"] >= bud * pct / 100 - 1e-9:  # потратил свой дневной % (1 TON и 40% → 0.40) — хватит
+    cap = cfg(s, "daily_scout_ton") if cfg(s, "daily_scout_ton") and a.get("daily_pct") is None else bud * pct / 100
+    if bud and st["spent"] >= cap - 1e-9:  # потратил свой дневной % (1 TON и 40% → 0.40) — хватит
         return "spent"
     return None
 
@@ -1160,6 +1165,8 @@ async def apply_daily(s: dict, cl, aid: str) -> float | None:
         lim = round(rest * pct / 100, 2) if pct and rest else None
         if pct >= 100:
             lim = None
+        if a["kind"] == "scout" and cfg(s, "daily_scout_ton") and a.get("daily_pct") is None:
+            lim = cfg(s, "daily_scout_ton")
         await cl.edit_ad(int(aid), daily_budget_limit=lim)
     except Exception as e:  # noqa: BLE001
         note(s, f"⚠️ {a['name']}: дневной лимит не поставился — {e}")

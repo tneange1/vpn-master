@@ -1,7 +1,7 @@
 """PostgreSQL: модели и мелкие хелперы. Все секреты хранятся в полях *_enc (Fernet)."""
 from datetime import datetime
 
-from sqlalchemy import (BigInteger, Boolean, Float, DateTime, ForeignKey, Integer,
+from sqlalchemy import (BigInteger, Boolean, DateTime, ForeignKey, Integer,
                         String, Text, func, select)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -112,15 +112,6 @@ class Mod(Stamp, Base):
     secrets_enc: Mapped[str | None] = mapped_column(Text)
 
 
-class AdsProfile(Stamp, Base):
-    """Профиль Telegram Ads: свой API-токен (ads.telegram.org/account/api) — по одному на аккаунт/организацию."""
-    __tablename__ = "ads_profiles"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    name: Mapped[str] = mapped_column(String(100))
-    token_enc: Mapped[str] = mapped_column(Text)
-    account_id: Mapped[str | None] = mapped_column(String(64))  # выбранный связанный аккаунт (None — основной)
-
-
 class CfAccount(Stamp, Base):
     """Cloudflare: API-токен (Bearer) или Global API Key + e-mail."""
     __tablename__ = "cf_accounts"
@@ -145,28 +136,6 @@ class ProxyServer(Stamp, Base):
     username: Mapped[str] = mapped_column(String(64))
     password_enc: Mapped[str] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-
-
-class AdsAuto(Stamp, Base):
-    """Авто-CPM объявления Telegram Ads: по показам за интервал поднимает или снижает CPM."""
-    __tablename__ = "ads_auto"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    profile_id: Mapped[int] = mapped_column(ForeignKey("ads_profiles.id", ondelete="CASCADE"))
-    ad_id: Mapped[int] = mapped_column(BigInteger)
-    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    interval_min: Mapped[int] = mapped_column(Integer, default=15)
-    low_views: Mapped[int] = mapped_column(Integer, default=0)  # показов за интервал ≤ → поднять
-    high_views: Mapped[int] = mapped_column(Integer, default=0)  # показов за интервал ≥ → снизить (0 — не снижать)
-    pct: Mapped[bool] = mapped_column(Boolean, default=False)  # шаг в процентах, а не в валюте
-    step_up: Mapped[float] = mapped_column(Float, default=0.1)
-    step_down: Mapped[float] = mapped_column(Float, default=0.1)
-    min_cpm: Mapped[float] = mapped_column(Float, default=0)
-    max_cpm: Mapped[float] = mapped_column(Float, default=0)
-    notify: Mapped[str] = mapped_column(String(10), default="all")  # all | limits | off
-    last_check: Mapped[float | None] = mapped_column(Float)
-    last_views: Mapped[int | None] = mapped_column(Integer)
-    state: Mapped[str | None] = mapped_column(Text)
-    history: Mapped[str | None] = mapped_column(Text)  # JSON: последние события
 
 
 class Setting(Base):

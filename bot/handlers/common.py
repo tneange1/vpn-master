@@ -21,7 +21,6 @@ async def main_card() -> Card:
         ("🖥 Серверов", str(await db.count(db.Server))), ("🌊 Панелей", str(await db.count(db.Panel))),
         ("🛰 Нод", str(await db.count(db.Node))), ("🤖 Ботов Bedolaga", str(await db.count(db.Bedolaga))),
         ("🔑 SSH-ключей", str(await db.count(db.SshKey))),
-        ("📣 Профилей Ads", str(await db.count(db.AdsProfile))),
         ("☁️ Cloudflare", str(await db.count(db.CfAccount))),
         ("🧦 Прокси", str(await db.count(db.ProxyServer))),
     ], footer=f"версия {st.get('commit', '?')}" if st else None)
@@ -33,7 +32,7 @@ async def main_text() -> str:
 
 MAIN_KB = kb([("📦 Установка", "inst"), ("🛠 Управление", "mng")],
              [("🖥 Серверы", "srv:list"), ("🔑 SSH-ключи", "key:list")],
-             [("☁️ Cloudflare", "cf", "primary"), ("📣 Telegram Ads", "ads", "primary")],
+             [("☁️ Cloudflare", "cf", "primary")],
              [("⚙️ Бот", "bot")],
              [("❓ Помощь", "help")])
 
@@ -62,8 +61,6 @@ async def help_(c: CallbackQuery):
                   "бот отдаёт их список через свой веб-сервер (⚙️ Бот → 🌐 Веб-сервер).\n\n"
                   "<b>☁️ Cloudflare</b> — аккаунты (API Token или Global API Key), зоны, DNS-записи всех типов: добавить, "
                   "изменить, удалить, proxy вкл/выкл.\n\n"
-                  "<b>📣 Telegram Ads</b> — профили с API-токенами (несколько аккаунтов), объявления: создание, пауза, бюджет, "
-                  "правка, копия в другой профиль, 🤖 авто-CPM по показам, статистика, отчёты, связанные аккаунты, аудитории.\n\n"
                   "<b>🛠 Управление</b>\n"
                   "• Панели (привязаны к серверу): подключить существующую (найду на сервере), ноды — установить "
                   "(self-steal, профиль, сквад, хосты, WARP по желанию) или подключить с сервера, хосты, профили, сквады, "
@@ -386,7 +383,7 @@ async def dst_menu(c: CallbackQuery, state: FSMContext):
                   [("⬅️ Назад", _BACKS.get(back, "bot") if not back.startswith("pb") else f"pb:au:{back[2:]}")]))
 
 
-_BACKS = {"bk": "bk", "ap": "ads"}
+_BACKS = {"bk": "bk"}
 
 
 @router.message(Dest.chat)

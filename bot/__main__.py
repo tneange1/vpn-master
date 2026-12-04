@@ -10,7 +10,7 @@ from aiogram.types import BotCommand
 
 from . import config, crypto, db, forms, runtime
 from .ui import CTX, SCREENS
-from .handlers import ads, adsbulk, adspilot, bedolaga, brmod, cf, common, pxs, install, keys, linkext, mods, panels, pbak, security, servers, updates
+from .handlers import bedolaga, brmod, cf, common, pxs, install, keys, linkext, mods, panels, pbak, security, servers, updates
 
 
 class LiveMessage(BaseMiddleware):
@@ -59,7 +59,7 @@ async def main() -> None:
     # порядок важен: терминал и формы ловят текст раньше остальных
     dp.include_routers(common.router, forms.router, install.router, panels.router, mods.router,
                        security.router, updates.router, bedolaga.router, servers.router, keys.router,
-                       linkext.router, ads.router, cf.router, pxs.router, pbak.router, brmod.router, adsbulk.router, adspilot.router)
+                       linkext.router, cf.router, pxs.router, pbak.router, brmod.router)
     await bot.set_my_commands([BotCommand(command="menu", description="Главное меню"),
                                BotCommand(command="cancel", description="Отменить ввод"),
                                BotCommand(command="term", description="Терминал на сервере (открыть/закрыть)")])
@@ -70,10 +70,6 @@ async def main() -> None:
         await asyncio.Event().wait()
     runtime.dp = dp
     asyncio.create_task(common.autobackup_loop(bot))
-    from . import adsauto
-    asyncio.create_task(adsauto.loop(bot))
-    from . import adspilot as _ap
-    asyncio.create_task(_ap.loop(bot))
     from .handlers.linkext import le_autoupdate_loop
     asyncio.create_task(le_autoupdate_loop(bot))
     from . import panelbak

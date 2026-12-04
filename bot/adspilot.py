@@ -22,6 +22,7 @@ import time
 
 from aiogram import Bot
 
+from . import adtexts
 from . import adpresets as ap
 from . import bedolaga_api as bd
 from . import db
@@ -218,6 +219,35 @@ def _next_text(s: dict) -> int:
         [t["id"] for t in s["texts"] if t.get("on", True)] or [s["texts"][0]["id"]]
     s["_ti"] = (s.get("_ti", -1) + 1) % len(on)
     return on[s["_ti"]]
+
+
+async def _on_declined(s: dict, cl, aid: str, a: dict) -> None:
+    """Модерация Telegram отклонила объявление: этот текст выключить, объявлению поставить другой (перепроверка)."""
+    a["decl_t"] = a.get("text")
+    a["decl_n"] = a.get("decl_n", 0) + 1
+    bad = next((t for t in s["texts"] if t["id"] == a.get("text")), None)
+    if bad and bad.get("on", True):
+        bad["on"], bad["why"] = False, "отклонён модерацией Telegram"
+        note(s, f"🚫 Текст #{bad['id']} отклонён модерацией — выключил: «{bad['text'][:70]}…»")
+    ok = [t for t in s["texts"] if t.get("on", True) and adtexts._ok(t["text"])]
+    if not ok or a["decl_n"] > 3:
+        await retire(s, cl, aid, "отклонено модерацией, подходящих текстов нет")
+        return
+    t = ok[a["decl_n"] % len(ok)]
+    try:
+        await cl.edit_ad(int(aid), text=t["text"])
+        a["text"] = t["id"]
+        note(s, f"✍️ {a['name']}: отклонено модерацией — поставил текст #{t['id']}, ждёт повторной проверки")
+    except Exception as e:  # noqa: BLE001
+        note(s, f"⚠️ {a['name']}: не сменил текст после отказа — {e}")
+
+
+def _bad_texts_off(s: dict) -> None:
+    """Тексты, которые нарушают правила Telegram Ads (бренды, обход блокировок, «лучший» и т.п.), — выключить."""
+    for t in s.get("texts") or []:
+        if t.get("on", True) and not adtexts._ok(t["text"]):
+            t["on"], t["why"] = False, "нарушает правила Telegram Ads"
+            note(s, f"🚫 Текст #{t['id']} выключил — против правил Telegram Ads: «{t['text'][:70]}…»")
 
 
 # ------------------------------------------------------------------ создание объявлений
@@ -1084,6 +1114,9 @@ async def collect(s: dict, cl) -> None:
                 t["revenue"] = t.get("revenue", 0) + max(0.0, new["revenue"] - old.get("revenue", 0))
         a["s"] = new
         a["status"] = info.get("status")
+        stl = str(a["status"] or "").lower()
+        if ("declin" in stl or "reject" in stl) and a.get("state") == "live" and a.get("decl_t") != a.get("text"):
+            await _on_declined(s, cl, aid, a)
         prev = a.get("remaining")
         a["remaining"] = float(info.get("remaining_budget") or 0)
         if a["kind"] == "pack" and prev is not None and a["remaining"] > prev + 0.05:
@@ -1595,6 +1628,7 @@ async def tick(s: dict, cl, force: bool = False) -> list[str]:
                 s.setdefault("queue", []).append(u)
             note(s, f"🧊 @{u}: холд закончился — снова в разведку")
     s["mode"] = "budget"
+    _bad_texts_off(s)
     if not s.get("queue") and not s.get("wave_ads"):  # очередь пуста — добрать непроверенных ботов пресета
         p = await ap.get(s["k"]) or {}
         busy = {u for a_ in s["ads"].values() if a_.get("state") in ("live", "parked") for u in a_["bots"]}

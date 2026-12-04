@@ -7,9 +7,9 @@ import time
 from datetime import datetime, timezone
 
 import httpx
-from aiogram import F, Router
+from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery
+from aiogram.types import CallbackQuery, FSInputFile
 
 from .. import crypto, db
 from ..forms import Field, form, start_form
@@ -80,8 +80,40 @@ async def ads_home(c: CallbackQuery, state: FSMContext):
                                           "Ads API → Copy Token. Для каждого Telegram-аккаунта / организации — свой профиль.")
     btns = [[(f"👤 {p.name}", f"ads:p:{p.id}")] for p in profiles]
     btns.append([("➕ Добавить профиль", "ads:new", "success")])
+    if profiles:
+        btns.append([("📦 Перенос в Marketing", "ads:exp")])
     btns.append([("⬅️ Меню", "menu")])
     await show(c, "", kb(*btns), card=card)
+
+
+@router.callback_query(F.data.startswith("ads:exp"))
+async def ads_export(c: CallbackQuery, bot: Bot):
+    """Выгрузка всего Telegram Ads в файл для отдельного бота Marketing."""
+    from .. import adsexport
+    if c.data == "ads:exp":
+        return await show(c, "📦 <b>Перенос Telegram Ads в Marketing</b>\n\n"
+                             "Пришлю файл <code>ads-export-*.json</code>: профили Ads, автопилоты (разведка, пачки, "
+                             "очередь), пресеты ботов, тексты, подключения Bedolaga с SSH к их серверам, курс TON, ключ Wallet.\n\n"
+                             "Дальше в Marketing: ⚙️ Бот → 📥 Перенос из vpn-master → перешли файл.\n\n"
+                             "⚠️ В файле токены и пароли открытым текстом — после переноса удали его.\n"
+                             "После переноса нажми «⏸ Выключить автопилоты здесь», чтобы два бота не управляли одними "
+                             "объявлениями.",
+                          kb([("📦 Сделать файл", "ads:exp:go", "primary")],
+                             [("⏸ Выключить автопилоты здесь", "ads:exp:off")], [("⬅️ Назад", "ads")]))
+    if c.data == "ads:exp:off":
+        n = await adsexport.stop_pilots()
+        return await show(c, f"⏸ Автопилотов поставлено на паузу: {n}. Объявления в Ads не трогал — ими управляет Marketing.",
+                          kb([("⬅️ Назад", "ads")]))
+    await c.answer("Собираю…")
+    try:
+        path, sm = await adsexport.write()
+        await bot.send_document(c.message.chat.id, FSInputFile(path),
+                                caption=f"📦 Перенос в Marketing: профилей {sm['profiles']}, автопилотов {sm['pilots']}, "
+                                        f"пресетов {sm['presets']}, Bedolaga {sm['bedolaga']} (SSH {sm['servers']}).\n"
+                                        "⚠️ Внутри токены — после импорта удали файл.")
+        path.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001
+        return await say(c, f"❌ Не собрал файл: <code>{h(e)}</code>", kb([("⬅️ Назад", "ads")]))
 
 
 @router.callback_query(F.data == "ads:new")
